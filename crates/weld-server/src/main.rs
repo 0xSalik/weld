@@ -7707,6 +7707,307 @@ fn verify_oidc_token(
     Ok(claims)
 }
 
+#[derive(Debug, Default)]
+struct ParsedMail {
+    from: String,
+    subject: String,
+    to: String,
+    body: String,
+}
+
+/// Route a service-desk recipient: `servicedesk+<project-path>@domain`.
+fn imap_route_project(to_header: &str) -> Option<String> {
+    for addr in to_header.split(',') {
+        let addr = addr.trim().trim_matches('<').trim_matches('>');
+        let local = addr.split('@').next().unwrap_or("");
+        if let Some(rest) = local.strip_prefix("servicedesk+") {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn decode_qp(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < bytes.len() {
+                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_mail(raw: &str) -> ParsedMail {
+    let mut mail = ParsedMail::default();
+    let (head, rest) = match raw.split_once("\r\n\r\n") {
+        Some((h, b)) => (h.to_string(), b.to_string()),
+        None => match raw.split_once("\n\n") {
+            Some((h, b)) => (h.to_string(), b.to_string()),
+            None => (raw.to_string(), String::new()),
+        },
+    };
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in head.lines() {
+        if (line.starts_with(' ') || line.starts_with('\t')) && !headers.is_empty() {
+            let last = headers.last_mut().unwrap();
+            last.1.push(' ');
+            last.1.push_str(line.trim());
+        } else if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let get = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    mail.from = get("from");
+    mail.subject = get("subject");
+    mail.to = get("to");
+    let ctype = get("content-type").to_ascii_lowercase();
+    let mut body = rest.clone();
+    if ctype.contains("multipart/") {
+        if let Some(boundary) = ctype
+            .split("boundary=")
+            .nth(1)
+            .map(|b| b.trim().trim_matches('"').to_string())
+        {
+            for part in rest.split(&format!("--{boundary}")) {
+                let (phead, pbody) = match part.split_once("\r\n\r\n") {
+                    Some((h, b)) => (h.to_string(), b.to_string()),
+                    None => match part.split_once("\n\n") {
+                        Some((h, b)) => (h.to_string(), b.to_string()),
+                        None => continue,
+                    },
+                };
+                if phead.to_ascii_lowercase().contains("text/plain") {
+                    body = if phead.to_ascii_lowercase().contains("base64") {
+                        let cleaned: String =
+                            pbody.chars().filter(|c| !c.is_whitespace()).collect();
+                        b64_decode(&cleaned)
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            .unwrap_or_default()
+                    } else if phead.to_ascii_lowercase().contains("quoted-printable") {
+                        decode_qp(&pbody)
+                    } else {
+                        pbody
+                    };
+                    break;
+                }
+            }
+        }
+    } else if get("content-transfer-encoding")
+        .to_ascii_lowercase()
+        .contains("quoted-printable")
+    {
+        body = decode_qp(&body);
+    }
+    mail.body = body.trim().to_string();
+    mail
+}
+
+fn imap_read_until_tag(
+    reader: &mut std::io::BufReader<std::net::TcpStream>,
+    tag: &str,
+    literal_sink: &mut Vec<u8>,
+) -> Result<String, String> {
+    use std::io::BufRead as _;
+    let mut all = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("imap connection closed".into());
+        }
+        // Literal `{n}` at end of line: read exactly n bytes.
+        if let Some(open) = line.rfind('{') {
+            if line.trim_end().ends_with('}') {
+                let len_str = line[open + 1..].trim().trim_end_matches('}');
+                if let Ok(len) = len_str.parse::<usize>() {
+                    let mut buf = vec![0u8; len];
+                    use std::io::Read as _;
+                    reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                    literal_sink.extend_from_slice(&buf);
+                    all.push_str(&line);
+                    // The remainder of the FETCH response line (e.g. ")")
+                    // arrives as its own line; read and buffer it.
+                    let mut rest = String::new();
+                    let _ = reader.read_line(&mut rest);
+                    all.push_str(&rest);
+                    continue;
+                }
+            }
+        }
+        let done = line.starts_with(&format!("{tag} "));
+        all.push_str(&line);
+        if done {
+            return Ok(all);
+        }
+    }
+}
+
+fn imap_poll_once(state: &AppState) -> Result<usize, String> {
+    use std::io::Write as _;
+    let host = std::env::var("WELD_IMAP_HOST").unwrap_or_default();
+    if host.is_empty() {
+        return Ok(0);
+    }
+    let port: u16 = std::env::var("WELD_IMAP_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(143);
+    let user = std::env::var("WELD_IMAP_USER").unwrap_or_default();
+    let pass = std::env::var("WELD_IMAP_PASS").unwrap_or_default();
+    let fallback_project = std::env::var("WELD_SERVICEDESK_PROJECT").unwrap_or_default();
+    let mut stream =
+        std::net::TcpStream::connect((host.as_str(), port)).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let mut reader = std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut sink: Vec<u8> = Vec::new();
+    // Greeting line.
+    {
+        use std::io::BufRead as _;
+        let mut g = String::new();
+        let _ = reader.read_line(&mut g);
+    }
+    let mut tag_counter = 0u32;
+    let mut cmd = |stream: &mut std::net::TcpStream,
+                   reader: &mut std::io::BufReader<std::net::TcpStream>,
+                   cmd_str: &str,
+                   sink: &mut Vec<u8>|
+     -> Result<String, String> {
+        tag_counter += 1;
+        let tag = format!("a{tag_counter}");
+        stream
+            .write_all(format!("{tag} {cmd_str}\r\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+        imap_read_until_tag(reader, &tag, sink)
+    };
+    cmd(
+        &mut stream,
+        &mut reader,
+        &format!("LOGIN \"{user}\" \"{pass}\""),
+        &mut sink,
+    )?;
+    cmd(&mut stream, &mut reader, "SELECT INBOX", &mut sink)?;
+    sink.clear();
+    let search_resp = cmd(&mut stream, &mut reader, "SEARCH UNSEEN", &mut sink)?;
+    let mut ids: Vec<String> = Vec::new();
+    for line in search_resp.lines() {
+        if let Some(rest) = line.strip_prefix("* SEARCH") {
+            ids.extend(rest.split_whitespace().map(|s| s.to_string()));
+        }
+    }
+    let author_id = {
+        let db = state.db.lock().unwrap();
+        db.system_user("service-desk")?.id
+    };
+    let mut created = 0;
+    for id in &ids {
+        sink.clear();
+        let _ = cmd(
+            &mut stream,
+            &mut reader,
+            &format!("FETCH {id} (RFC822)"),
+            &mut sink,
+        );
+        let raw = String::from_utf8_lossy(&sink).into_owned();
+        if raw.is_empty() {
+            continue;
+        }
+        let mail = parse_mail(&raw);
+        let project_path = imap_route_project(&mail.to).unwrap_or_else(|| fallback_project.clone());
+        if project_path.is_empty() {
+            continue;
+        }
+        let project = {
+            let db = state.db.lock().unwrap();
+            db.project_by_path(&project_path).ok().flatten()
+        };
+        let Some(project) = project else { continue };
+        let title = if mail.subject.is_empty() {
+            "(no subject)".to_string()
+        } else {
+            mail.subject.clone()
+        };
+        let body = format!("From: {}\n\n{}", mail.from, mail.body);
+        let _ = state.db.lock().unwrap().create_issue(
+            project.id,
+            &title,
+            &body,
+            "service-desk",
+            author_id,
+        );
+        created += 1;
+        let _ = cmd(
+            &mut stream,
+            &mut reader,
+            &format!("STORE {id} +FLAGS (\\Seen)"),
+            &mut sink,
+        );
+    }
+    let _ = cmd(&mut stream, &mut reader, "LOGOUT", &mut sink);
+    Ok(created)
+}
+
+async fn imap_loop(state: AppState) {
+    let interval: u64 = std::env::var("WELD_IMAP_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(interval.max(5))).await;
+        let st = state.clone();
+        match tokio::task::spawn_blocking(move || imap_poll_once(&st)).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => tracing::info!(target: "weld::imap", "created {n} service-desk issues"),
+            Ok(Err(e)) => tracing::warn!(target: "weld::imap", "poll failed: {e}"),
+            Err(e) => tracing::warn!(target: "weld::imap", "poll worker failed: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod imap_tests {
+    use super::*;
+
+    #[test]
+    fn plus_addressing_routing() {
+        assert_eq!(
+            imap_route_project("Help Desk <servicedesk+team/support@x.io>"),
+            Some("team/support".to_string())
+        );
+        assert_eq!(imap_route_project("someone@x.io"), None);
+    }
+
+    #[test]
+    fn mail_parsing_qp_and_multipart() {
+        let raw = "From: Customer <c@x.io>\r\nTo: servicedesk+demo@localhost\r\nSubject: Cant log in\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello=20Weld=21\r\nSecond line\r\n";
+        let m = parse_mail(raw);
+        assert_eq!(m.subject, "Cant log in");
+        assert!(m.body.contains("Hello Weld!"), "body={}", m.body);
+        let mp = "From: a@b.c\r\nTo: servicedesk+demo@localhost\r\nSubject: MP\r\nContent-Type: multipart/alternative; boundary=BB\r\n\r\n--BB\r\nContent-Type: text/plain\r\n\r\nplain body\r\n--BB--\r\n";
+        let m2 = parse_mail(mp);
+        assert_eq!(m2.body.trim(), "plain body");
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -8887,6 +9188,12 @@ async fn main() {
         port: cfg.port,
     };
     tokio::spawn(cron_loop(state.clone()));
+    if !std::env::var("WELD_IMAP_HOST")
+        .unwrap_or_default()
+        .is_empty()
+    {
+        tokio::spawn(imap_loop(state.clone()));
+    }
     let ssh_port: u16 = std::env::var("WELD_SSH_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
