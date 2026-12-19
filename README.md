@@ -91,7 +91,7 @@ bash scripts/smoke.sh
 
 ```mermaid
 graph TD
-    Browser["Browser (server-rendered UI, WebSocket)"]
+    Browser["Browser (SvelteKit SPA, embedded in binary)"]
     GitHTTP["Git smart-HTTPclient"]
     GitSSH["OpenSSH client"]
     Agent["weld-agent"]
@@ -126,7 +126,8 @@ graph TD
 | `weld-agent` | Standalone build agent binary (register/claim/run/report) |
 | `weld-query` | Shared query-language parser + evaluator |
 | `weld-search` | Code search over revisions (text/files/symbols, SLOC, trigrams) |
-| `weld-web` | App shell + design system (adapted from [designs.here](https://designs.here) free designs: `--dh-*` tokens, pill nav, soft-well fields, badges; Apple-like blue/white light theme + dark) |
+| `ui/` (SvelteKit) | Single-page app (Svelte 5 + Tailwind v4 + bits-ui + lucide): collapsible sidebar, topbar with ⌘K command palette, toasts, light/dark/auto theming. Built with Bun and embedded into the server binary via `rust-embed` (`ui/build`); legacy `~` URLs redirect to clean routes client-side |
+| `weld-web` | Legacy server-rendered shell/styles retained for non-SPA paths (retired page handlers) |
 | `weld-tod` | `tod` CLI binary (issues/pulls/builds/projects) |
 
 Key flows:
@@ -318,12 +319,13 @@ re-running them is safe on existing databases.
 
 ## Design decisions
 
-- **Server-rendered UI, no SPA.** Pages are string-built HTML with tiny
-  inline JS islands (theme segmented control, palette, log polling,
-  terminal). Initial JS is a few KB; light/dark themes are CSS variables
-  applied before first paint. The design language (tokens, buttons,
-  fields, badges, side-nav pill) is adapted from the free
-  [designs.here](https://designs.here) library under its licence.
+- **SvelteKit SPA embedded in the binary.** The web UI (`ui/`, Svelte 5 +
+  Tailwind v4 + bits-ui, shadcn-style zinc theme, light/dark/auto) is built
+  with Bun (`bun run build`) and embedded via `rust-embed`; the server
+  serves `index.html` for client-side navigations and static assets for
+  `/_app/*`. All data comes from the JSON API under `/api/*`. Legacy `~`
+  URLs redirect to the clean SPA routes. Build the UI before compiling
+  Rust (CI and the Dockerfile do this); `ui/build` is git-ignored.
 - **SQLite (WAL) by default.** One file, no operational database; the same
   schema serves personal and small-team deployments. Postgres/MySQL are
   not currently supported backends.

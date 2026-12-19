@@ -4080,15 +4080,33 @@ async fn api_issue_create(
     }
 }
 
-async fn api_builds(State(s): State<AppState>, headers: HeaderMap) -> Response {
+async fn api_builds(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<PackParam>,
+) -> Response {
     if api_auth(&s, &headers).is_none() {
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
+    let project_id = match &qp.name {
+        Some(n) => {
+            let db = s.db.lock().unwrap();
+            match db.project_by_path(n).ok().flatten() {
+                Some(p) => Some(p.id),
+                None => return json_err(StatusCode::NOT_FOUND, "project not found"),
+            }
+        }
+        None => None,
+    };
     let builds = {
         let db = s.db.lock().unwrap();
-        db.list_builds(None, None).unwrap_or_default()
+        db.list_builds(project_id, None).unwrap_or_default()
     };
-    axum::Json(serde_json::json!(builds.iter().map(|b| serde_json::json!({"id": b.id, "number": b.number, "job": b.job_name, "status": b.status, "executor": b.executor})).collect::<Vec<_>>())).into_response()
+    axum::Json(serde_json::json!(builds
+        .iter()
+        .map(build_json)
+        .collect::<Vec<_>>()))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -11148,6 +11166,80 @@ async fn api_workspaces_global(State(s): State<AppState>, headers: HeaderMap) ->
     axum::Json(serde_json::json!({"workspaces": list.iter().map(|w| serde_json::json!({"id": w.id, "project_id": w.project_id, "name": w.name, "branch": w.branch, "status": w.status})).collect::<Vec<_>>()})).into_response()
 }
 
+#[derive(Deserialize)]
+struct PullCreateJson {
+    project: String,
+    title: String,
+    body: Option<String>,
+    source_branch: String,
+    target_branch: String,
+    merge_strategy: Option<String>,
+}
+
+async fn api_pull_create_json(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<PullCreateJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let p = match lookup_project(&s, &f.project) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let strategy = f
+        .merge_strategy
+        .clone()
+        .unwrap_or_else(|| "CREATE_MERGE_COMMIT_IF_NECESSARY".to_string());
+    let created = {
+        let db = s.db.lock().unwrap();
+        db.create_pull(
+            p.id,
+            f.title.trim(),
+            f.body.as_deref().unwrap_or(""),
+            f.source_branch.trim(),
+            f.target_branch.trim(),
+            user.id,
+            &strategy,
+        )
+    };
+    match created {
+        Ok(pr) => {
+            let _ = enqueue_triggered(
+                &s,
+                &p,
+                &pr.source_branch.clone(),
+                "",
+                TriggerKind::PullOpened,
+            );
+            let link = format!("/projects/{}/~pulls/{}", p.path, pr.number);
+            let watchers =
+                s.db.lock()
+                    .unwrap()
+                    .watchers("project", p.id)
+                    .unwrap_or_default();
+            notify_many(
+                &s,
+                &watchers,
+                Some(user.id),
+                "pull.opened",
+                &format!("New pull request #{}: {}", pr.number, pr.title),
+                &link,
+            );
+            fire_webhooks(
+                s.clone(),
+                p.id,
+                "pull.opened",
+                serde_json::json!({"project": p.path, "number": pr.number, "title": pr.title}),
+            );
+            axum::Json(serde_json::json!({"number": pr.number, "title": pr.title})).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -11328,7 +11420,8 @@ fn serve_spa(path: &str, headers: &HeaderMap) -> Option<Response> {
     let file_ext = rel.rsplit('.').next().unwrap_or("");
     let looks_like_asset =
         !file_ext.is_empty() && file_ext.len() <= 5 && rel.contains('.') && !rel.contains('/');
-    if accept.contains("text/html") && !path.contains(".git") && !looks_like_asset {
+    let wants_html = accept.contains("text/html") || accept.is_empty() || accept.contains("*/*");
+    if wants_html && !path.contains(".git") && !looks_like_asset {
         if let Some(index) = Assets::get("index.html") {
             return Some(
                 (
@@ -11340,6 +11433,15 @@ fn serve_spa(path: &str, headers: &HeaderMap) -> Option<Response> {
         }
     }
     None
+}
+
+/// GET handler for SPA page paths that also carry a legacy POST form
+/// endpoint (e.g. /login): serves the embedded app shell.
+async fn spa_page(headers: HeaderMap) -> Response {
+    match serve_spa("/", &headers) {
+        Some(resp) => resp,
+        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
 }
 
 async fn git_fallback(
@@ -11726,10 +11828,10 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
-        .route("/login", post(login))
-        .route("/signup", post(signup))
-        .route("/logout", post(logout))
-        .route("/projects/new", post(create_project))
+        .route("/login", get(spa_page).post(login))
+        .route("/signup", get(spa_page).post(signup))
+        .route("/logout", get(spa_page).post(logout))
+        .route("/projects/new", get(spa_page).post(create_project))
         .route("/projects/{name}/~edit", post(edit_file))
         .route("/projects/{name}/~branches/create", post(branch_create))
         .route("/projects/{name}/~branches/delete", post(branch_delete))
@@ -11781,7 +11883,7 @@ fn router(state: AppState) -> Router {
         .route("/mcp", post(mcp_handler))
         .route("/api/projects", get(api_projects))
         .route("/api/issues", get(api_issues_list).post(api_issue_create))
-        .route("/api/pulls", get(api_pulls_list))
+        .route("/api/pulls", get(api_pulls_list).post(api_pull_create_json))
         .route("/api/builds", get(api_builds))
         .route("/api/builds/run", post(api_build_run))
         .route("/cluster/heartbeat", post(cluster_heartbeat))
@@ -11813,7 +11915,7 @@ fn router(state: AppState) -> Router {
         .route("/internal/push", post(internal_push))
         .route("/~profile/ssh-keys", post(ssh_key_add))
         .route("/~profile/ssh-keys/{id}/delete", post(ssh_key_delete))
-        .route("/login/2fa", post(login_2fa))
+        .route("/login/2fa", get(spa_page).post(login_2fa))
         .route("/~profile/tokens", post(token_create))
         .route("/~profile/tokens/{id}/delete", post(token_delete))
         .route("/~profile/totp/setup", post(totp_setup))

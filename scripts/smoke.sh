@@ -11,12 +11,12 @@ BASE="http://127.0.0.1:$PORT"
 PID=$!
 trap 'kill $PID 2>/dev/null || true; rm -rf "$DATA"' EXIT
 sleep 1
-curl -sf -c "$DATA/cookies" -d "name=alice&email=a@example.com&password=smoke-password-123" -o /dev/null "$BASE/signup"
-curl -sf -b "$DATA/cookies" -d "name=demo&description=Demo" -o /dev/null "$BASE/projects/new"
-curl -sf -b "$DATA/cookies" -d "title=Smoke bug&body=broken&labels=bug" -o /dev/null "$BASE/projects/demo/~issues"
-curl -s -b "$DATA/cookies" "$BASE/projects/demo/~issues?q=%22Labels%22+contains+%22bug%22" | grep -q "Smoke bug"
+curl -sf -c "$DATA/cookies" -H "Content-Type: application/json" -d '{"name":"alice","email":"a@example.com","password":"smoke-password-123"}' -o /dev/null "$BASE/api/auth/signup"
+curl -sf -b "$DATA/cookies" -H "Content-Type: application/json" -d '{"name":"demo","description":"Demo"}' -o /dev/null "$BASE/api/projects"
+curl -sf -b "$DATA/cookies" -H "Content-Type: application/json" -d '{"project":"demo","title":"Smoke bug","body":"broken","labels":"bug"}' -o /dev/null "$BASE/api/issues"
+curl -s -b "$DATA/cookies" "$BASE/api/issues?name=demo&q=%22Labels%22+contains+%22bug%22" | grep -q "Smoke bug"
 curl -sf -b "$DATA/cookies" --data-urlencode "job_name=build" --data-urlencode $'commands=echo building-now' -o /dev/null "$BASE/projects/demo/~ci/save"
-curl -sf -b "$DATA/cookies" -d "job_name=build&branch=main&executor=server-shell" -o /dev/null "$BASE/projects/demo/~builds"
+curl -sf -b "$DATA/cookies" -H "Content-Type: application/json" -d '{"project":"demo","job_name":"build","branch":"main","executor":"server-shell"}' -o /dev/null "$BASE/api/builds/run"
 sleep 3
 curl -s "$BASE/projects/demo/~builds/build/badge.svg" | grep -q "success"
 printf "pkg-bytes" > "$DATA/blob.bin"

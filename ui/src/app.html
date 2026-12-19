@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<link
+			rel="icon"
+			href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='black'/%3E%3Cpath d='M5 21 L12.5 13.5 L19 20 L27 12' stroke='white' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='16' cy='9' r='2' fill='white'/%3E%3C/svg%3E"
+		/>
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Weld</title>
+		<script>
+			// Legacy ~-URLs -> clean SPA routes
+			try {
+				var p = location.pathname,
+					orig = p,
+					map = [
+						['/~code-search/', '/search/'],
+						['/~admin/users', '/admin/users'],
+						['/~admin/audit', '/admin/audit'],
+						['/~projects', '/projects'],
+						['/~pulls', '/pulls'],
+						['/~issues', '/issues'],
+						['/~builds', '/builds'],
+						['/~packages', '/packages'],
+						['/~workspaces', '/workspaces'],
+						['/~dashboards', '/dashboards'],
+						['/~notifications', '/notifications'],
+						['/~profile', '/profile'],
+						['/~password-reset', '/reset-password'],
+						['/~command-palette', '/projects'],
+						['/~ai', '/ai'],
+						['/~import', '/import'],
+						['/~cluster', '/cluster']
+					];
+				for (var i = 0; i < map.length; i++) {
+					if (p === map[i][0] || p.indexOf(map[i][0] + '/') === 0) {
+						p = map[i][1] + p.slice(map[i][0].length);
+						break;
+					}
+				}
+				if (p !== orig || p.indexOf('/~') > -1) {
+					p = p.replace(/\/~([a-z][a-z-]*)/g, '/$1');
+				}
+				if (p !== orig) location.replace(p + location.search + location.hash);
+			} catch (e) {}
+		</script>
+		<script>
+			try {
+				var m = document.cookie.match(/colorMode=(light|dark|auto)/);
+				var mode = m && m[1] !== 'auto' ? m[1] : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+				if (mode === 'dark') document.documentElement.classList.add('dark');
+			} catch (e) {}
+		</script>
+		%sveltekit.head%
+	</head>
+	<body data-sveltekit-preload-data="hover">
+		<div style="display: contents">%sveltekit.body%</div>
+	</body>
+</html>

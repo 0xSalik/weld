@@ -4,7 +4,7 @@
 
 ```mermaid
 graph TD
-    Browser["Browser (server-rendered UI, WebSocket)"]
+    Browser["Browser (SvelteKit SPA, embedded in binary)"]
     GitHTTP["Git smart-HTTPclient"]
     GitSSH["OpenSSH client"]
     Agent["weld-agent"]
@@ -40,7 +40,8 @@ graph TD
 | `weld-agent` | Standalone agent binary (`weld-agent`) |
 | `weld-query` | Shared query-language parser/evaluator |
 | `weld-search` | Code search (git-grep backed), SLOC, trigrams |
-| `weld-web` | HTML shell, design tokens (designs.here-derived `--dh-*`), page/auth layouts |
+| `ui/` (SvelteKit) | SPA source (Svelte 5 + Tailwind v4 + bits-ui); `bun run build` output in `ui/build` is embedded into the `weld` binary via `rust-embed` |
+| `weld-web` | Legacy server-rendered shell/styles for retired non-SPA handlers |
 | `weld-tod` | `tod` CLI binary |
 
 ## Request flows
@@ -63,10 +64,14 @@ graph TD
 
 ## Design decisions
 
-1. **Server-rendered UI, no SPA** — string-built HTML + small JS islands
-   (command-palette modal, theme segmented control, dropdowns, toasts,
-   log polling, PTY terminal). Tiny initial JS; themes via CSS custom
-   properties applied before first paint.
+1. **SvelteKit SPA embedded in the binary** — `ui/` (Svelte 5, Tailwind v4,
+   bits-ui, lucide) built with Bun; `rust-embed` serves assets and the
+   `index.html` fallback for client routes. Interactive shell: ⌘K command
+   palette (live `/api/palette` filtering), collapsible sidebar, user
+   dropdown, toasts, light/dark/auto theming (applied pre-paint). Legacy
+   `~` URLs are redirected to clean routes by an inline script in
+   `app.html`; POST-only legacy form endpoints (e.g. `/login`) share their
+   path with a GET handler that serves the SPA shell.
 2. **SQLite (WAL) by default** — one file, no operational DB, forward-only
    versioned migrations. (Cluster replication would require a networked
    backend — deliberately out of scope.)

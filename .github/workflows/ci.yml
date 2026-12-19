@@ -8,6 +8,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --cwd ui && bun run --cwd ui build
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
