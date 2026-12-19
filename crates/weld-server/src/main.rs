@@ -433,6 +433,423 @@ async fn project_commits(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct PullForm {
+    title: String,
+    body: String,
+    source_branch: String,
+    target_branch: String,
+    merge_strategy: String,
+}
+
+fn pull_row(project_path: &str, p: &weld_db::PullRequest) -> String {
+    format!(
+        "<tr><td><a href='/projects/{}/~pulls/{}'>#{}</a></td><td>{}</td><td>{} → {}</td><td>{}</td></tr>",
+        weld_web::esc(project_path),
+        p.number,
+        p.number,
+        weld_web::esc(&p.title),
+        weld_web::esc(&p.source_branch),
+        weld_web::esc(&p.target_branch),
+        weld_web::esc(&p.state)
+    )
+}
+
+async fn pulls_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let pulls = {
+        let db = s.db.lock().unwrap();
+        db.list_pulls(Some(p.id)).unwrap_or_default()
+    };
+    let rows: String = pulls.iter().map(|pr| pull_row(&p.path, pr)).collect();
+    let body = format!(
+        "<div class='card'><h1>Pull Requests — {}</h1>\
+<form method='post' action='/projects/{}/~pulls'>\
+<div class='row'><label>Title</label><input name='title' required></div>\
+<div class='row'><label>Description</label><textarea name='body' rows='3'></textarea></div>\
+<div class='row'><label>Source branch</label><input name='source_branch' required></div>\
+<div class='row'><label>Target branch</label><input name='target_branch' required></div>\
+<div class='row'><label>Merge strategy</label><select name='merge_strategy'>\
+<option>CREATE_MERGE_COMMIT_IF_NECESSARY</option><option>CREATE_MERGE_COMMIT</option>\
+<option>SQUASH_SOURCE_BRANCH_COMMITS</option><option>REBASE_SOURCE_BRANCH_COMMITS</option></select></div>\
+<button>Create pull request</button></form>\
+<table><thead><tr><th>#</th><th>Title</th><th>Branches</th><th>State</th></tr></thead><tbody>{rows}</tbody></table></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Pull requests",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn pulls_global(State(s): State<AppState>, headers: HeaderMap) -> Html<String> {
+    let user = current_user(&s, &headers);
+    let pulls = {
+        let db = s.db.lock().unwrap();
+        db.list_pulls(None).unwrap_or_default()
+    };
+    let rows: String = pulls
+        .iter()
+        .map(|pr| {
+            format!(
+                "<tr><td>{} #{}</td><td>{}</td><td>{}</td></tr>",
+                pr.project_id,
+                pr.number,
+                weld_web::esc(&pr.title),
+                weld_web::esc(&pr.state)
+            )
+        })
+        .collect();
+    Html(weld_web::page(
+        "Pull requests",
+        user.as_ref().map(|u| u.name.as_str()),
+        &format!(
+            "<div class='card'><h1>Pull Requests</h1><table><tbody>{rows}</tbody></table></div>"
+        ),
+    ))
+}
+
+async fn pull_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<PullForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let created = {
+        let db = s.db.lock().unwrap();
+        db.create_pull(
+            p.id,
+            f.title.trim(),
+            &f.body,
+            f.source_branch.trim(),
+            f.target_branch.trim(),
+            user.id,
+            &f.merge_strategy,
+        )
+    };
+    match created {
+        Ok(pr) => {
+            Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn pull_detail(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let pr = {
+        let db = s.db.lock().unwrap();
+        db.pull_by_number(p.id, number).ok().flatten()
+    };
+    let pr = match pr {
+        Some(pr) => pr,
+        None => return err_page(&s, &headers, "Pull request not found.").into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let ahead =
+        weld_git::log_range(&bare, &pr.target_branch, &pr.source_branch).unwrap_or_default();
+    let activity = {
+        let db = s.db.lock().unwrap();
+        db.pr_activity(pr.id).unwrap_or_default()
+    };
+    let comments: String = activity
+        .iter()
+        .map(|c| format!("<li>{}</li>", weld_web::esc(c)))
+        .collect();
+    let body = format!(
+        "<div class='card'><h1>#{} {}</h1><p>{} → {} · <b>{}</b> · strategy {}</p><p>{}</p>\
+<h2>Commits ahead ({})</h2><pre>{}</pre>\
+<h2>Comments</h2><ul>{comments}</ul>\
+<form method='post' action='/projects/{}/~pulls/{}/comments'><div class='row'><textarea name='body' rows='3' required></textarea></div><button>Comment</button></form>\
+<h2>Review</h2><form method='post' action='/projects/{}/~pulls/{}/reviews'>\
+<select name='state'><option>approved</option><option>changes_requested</option><option>commented</option></select> \
+<input name='body' placeholder='review comment'> <button>Submit review</button></form>\
+<form method='post' action='/projects/{}/~pulls/{}/merge'><button>Merge pull request</button></form> \
+<form method='post' action='/projects/{}/~pulls/{}/discard'><button class='ghost'>Discard</button></form> \
+<form method='post' action='/projects/{}/~pulls/{}/reopen'><button class='ghost'>Reopen</button></form></div>",
+        pr.number,
+        weld_web::esc(&pr.title),
+        weld_web::esc(&pr.source_branch),
+        weld_web::esc(&pr.target_branch),
+        weld_web::esc(&pr.state),
+        weld_web::esc(&pr.merge_strategy),
+        weld_web::esc(&pr.body),
+        ahead.len(),
+        weld_web::esc(&ahead.join("\n")),
+        weld_web::esc(&p.path), pr.number,
+        weld_web::esc(&p.path), pr.number,
+        weld_web::esc(&p.path), pr.number,
+        weld_web::esc(&p.path), pr.number,
+        weld_web::esc(&p.path), pr.number,
+    );
+    Html(weld_web::page(
+        "Pull request",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct BodyForm {
+    body: String,
+}
+#[derive(Deserialize)]
+struct ReviewForm {
+    state: String,
+    body: String,
+}
+
+async fn pull_comment(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    Form(f): Form<BodyForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let pr = lookup_pull(&s, &name, number);
+    match pr {
+        Ok((p, pr)) => {
+            let _ = s.db.lock().unwrap().add_pr_comment(pr.id, user.id, &f.body);
+            Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn pull_review(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    Form(f): Form<ReviewForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    match lookup_pull(&s, &name, number) {
+        Ok((p, pr)) => {
+            let _ =
+                s.db.lock()
+                    .unwrap()
+                    .add_pr_review(pr.id, user.id, &f.state, &f.body);
+            Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+fn lookup_pull(
+    s: &AppState,
+    name: &str,
+    number: i64,
+) -> Result<(weld_db::Project, weld_db::PullRequest), String> {
+    let db = s.db.lock().map_err(|e| e.to_string())?;
+    let p = db
+        .project_by_path(name)
+        .map_err(|e| e.to_string())?
+        .ok_or("project not found")?;
+    let pr = db
+        .pull_by_number(p.id, number)
+        .map_err(|e| e.to_string())?
+        .ok_or("pull request not found")?;
+    Ok((p, pr))
+}
+
+async fn pull_merge(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    match lookup_pull(&s, &name, number) {
+        Ok((p, pr)) => {
+            let bare = weld_git::bare_path(&s.data_dir, p.id);
+            match weld_git::merge_pull(
+                &bare,
+                &pr.source_branch,
+                &pr.target_branch,
+                &pr.merge_strategy,
+                &user.name,
+                &user.email,
+            ) {
+                Ok(()) => {
+                    let _ = s.db.lock().unwrap().set_pull_state(pr.id, "merged");
+                    Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number))
+                        .into_response()
+                }
+                Err(e) => err_page(&s, &headers, &format!("merge failed: {e}")).into_response(),
+            }
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn pull_discard(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    let _ = current_user(&s, &headers);
+    match lookup_pull(&s, &name, number) {
+        Ok((p, pr)) => {
+            let _ = s.db.lock().unwrap().set_pull_state(pr.id, "discarded");
+            Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn pull_reopen(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    let _ = current_user(&s, &headers);
+    match lookup_pull(&s, &name, number) {
+        Ok((p, pr)) => {
+            let _ = s.db.lock().unwrap().set_pull_state(pr.id, "open");
+            Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CodeCommentForm {
+    path: String,
+    line_start: i64,
+    body: String,
+}
+
+async fn code_comments(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let comments = {
+        let db = s.db.lock().unwrap();
+        db.list_code_comments(p.id).unwrap_or_default()
+    };
+    let rows: String = comments.iter().map(|c| format!(
+        "<li>{}:{} — {}{} <form method='post' action='/projects/{}/~code-comments/{}/resolve' style='display:inline'><button class='ghost'>Resolve</button></form></li>",
+        weld_web::esc(&c.path), c.line_start, weld_web::esc(&c.body),
+        if c.resolved { " (resolved)" } else { "" },
+        weld_web::esc(&p.path), c.id
+    )).collect();
+    let body = format!(
+        "<div class='card'><h1>Code Comments — {}</h1><ul>{rows}</ul>\
+<form method='post' action='/projects/{}/~code-comments'>\
+<div class='row'><label>Path</label><input name='path' required></div>\
+<div class='row'><label>Line</label><input name='line_start' type='number' value='1'></div>\
+<div class='row'><label>Comment</label><textarea name='body' rows='3' required></textarea></div>\
+<button>Add code comment</button></form></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Code comments",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn code_comment_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<CodeCommentForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let oid = weld_git::head_oid(&bare);
+    let _ = s.db.lock().unwrap().add_code_comment(
+        p.id,
+        &oid,
+        f.path.trim(),
+        f.line_start,
+        &f.body,
+        user.id,
+    );
+    Redirect::to(&format!("/projects/{}/~code-comments", p.path)).into_response()
+}
+
+async fn code_comment_resolve(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, i64)>,
+) -> Response {
+    let _ = current_user(&s, &headers);
+    let _ = s.db.lock().unwrap().resolve_code_comment(id);
+    Redirect::to(&format!("/projects/{}/~code-comments", name)).into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -830,6 +1247,31 @@ fn router(state: AppState) -> Router {
         .route("/projects/{name}/~edit", post(edit_file))
         .route("/projects/{name}/~branches/create", post(branch_create))
         .route("/projects/{name}/~branches/delete", post(branch_delete))
+        .route("/~pulls", get(pulls_global))
+        .route("/projects/{name}/~pulls", get(pulls_list).post(pull_create))
+        .route("/projects/{name}/~pulls/{number}", get(pull_detail))
+        .route(
+            "/projects/{name}/~pulls/{number}/comments",
+            post(pull_comment),
+        )
+        .route(
+            "/projects/{name}/~pulls/{number}/reviews",
+            post(pull_review),
+        )
+        .route("/projects/{name}/~pulls/{number}/merge", post(pull_merge))
+        .route(
+            "/projects/{name}/~pulls/{number}/discard",
+            post(pull_discard),
+        )
+        .route("/projects/{name}/~pulls/{number}/reopen", post(pull_reopen))
+        .route(
+            "/projects/{name}/~code-comments",
+            get(code_comments).post(code_comment_create),
+        )
+        .route(
+            "/projects/{name}/~code-comments/{id}/resolve",
+            post(code_comment_resolve),
+        )
         .fallback(git_fallback)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

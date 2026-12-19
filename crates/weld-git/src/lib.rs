@@ -228,6 +228,116 @@ pub fn commit_file(
     result
 }
 
+/// HEAD oid (empty string for empty repo).
+pub fn head_oid(repo: &Path) -> String {
+    run(repo, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Oneline log for `target..source`.
+pub fn log_range(repo: &Path, target: &str, source: &str) -> Result<Vec<String>, String> {
+    let raw = run(repo, &["log", "--oneline", &format!("{target}..{source}")])?;
+    Ok(raw.lines().map(|s| s.to_string()).collect())
+}
+
+/// Merge `source` into `target` in a bare repo via a temp clone.
+/// Strategies (old enum names): CREATE_MERGE_COMMIT,
+/// CREATE_MERGE_COMMIT_IF_NECESSARY, SQUASH_SOURCE_BRANCH_COMMITS,
+/// REBASE_SOURCE_BRANCH_COMMITS.
+pub fn merge_pull(
+    bare: &Path,
+    source: &str,
+    target: &str,
+    strategy: &str,
+    author_name: &str,
+    author_email: &str,
+) -> Result<(), String> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("weld-merge-{}-{nonce}", std::process::id()));
+    let work = tmp.join("work");
+    let result = (|| -> Result<(), String> {
+        let out = Command::new("git")
+            .args(["clone", "-q", "--no-checkout"])
+            .arg(bare)
+            .arg(&work)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "clone: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let git = |args: &[&str]| -> Result<String, String> {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(&work)
+                .args(args)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !o.status.success() {
+                return Err(format!(
+                    "git {}: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        git(&["config", "user.name", author_name])?;
+        git(&["config", "user.email", author_email])?;
+        git(&["symbolic-ref", "HEAD", "refs/heads/weld-empty"])?;
+        git(&["fetch", "-q", "origin", "+refs/heads/*:refs/heads/*"])?;
+        // Fast-forward possible?
+        let ff = git(&["merge-base", "--is-ancestor", target, source]).is_ok();
+        match strategy {
+            "CREATE_MERGE_COMMIT_IF_NECESSARY" if ff => {
+                git(&[
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{source}:refs/heads/{target}"),
+                ])?;
+            }
+            "SQUASH_SOURCE_BRANCH_COMMITS" => {
+                git(&["checkout", "-q", target])?;
+                git(&["merge", "--squash", source])?;
+                git(&[
+                    "commit",
+                    "-qm",
+                    &format!("Squash merge {source} into {target}"),
+                ])?;
+                git(&["push", "-q", "origin", target])?;
+            }
+            "REBASE_SOURCE_BRANCH_COMMITS" => {
+                git(&["checkout", "-q", source])?;
+                git(&["rebase", target])?;
+                git(&["push", "-q", "origin", &format!("HEAD:refs/heads/{target}")])?;
+            }
+            _ => {
+                // CREATE_MERGE_COMMIT (and ff case of _IF_NECESSARY when not ff)
+                git(&["checkout", "-q", target])?;
+                git(&[
+                    "merge",
+                    "-q",
+                    "--no-ff",
+                    "-m",
+                    &format!("Merge {source} into {target}"),
+                    source,
+                ])?;
+                git(&["push", "-q", "origin", target])?;
+            }
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
 /// File contents at `rev:path`.
 pub fn show_file(repo: &Path, rev: &str, path: &str) -> Result<String, String> {
     run(repo, &["show", &format!("{rev}:{path}")])
@@ -348,6 +458,61 @@ mod tests {
         assert!(blame(&bare, "docs/hello.txt")
             .unwrap()
             .contains("hello weld"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_strategies_work() {
+        if ensure_git().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("weld-git-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        let bare = dir.join("r.git");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(&work, &["config", "user.email", "t@example.com"]);
+        git(&work, &["config", "user.name", "Tester"]);
+        std::fs::write(work.join("a.txt"), "a\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "base"]);
+        git(&work, &["checkout", "-qb", "feature"]);
+        std::fs::write(work.join("b.txt"), "b\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "feature work"]);
+        init_bare(&bare).unwrap();
+        git(
+            &work,
+            &["push", "-q", bare.to_str().unwrap(), "main", "feature"],
+        );
+        git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        assert_eq!(log_range(&bare, "main", "feature").unwrap().len(), 1);
+        merge_pull(
+            &bare,
+            "feature",
+            "main",
+            "SQUASH_SOURCE_BRANCH_COMMITS",
+            "Tester",
+            "t@example.com",
+        )
+        .unwrap();
+        assert!(show_file(&bare, "main", "b.txt").unwrap().contains("b"));
+        assert!(show_file(&bare, "main", "a.txt").unwrap().contains("a"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -66,7 +66,9 @@ pub fn page(title: &str, user: Option<&str>, body: &str) -> String {
 <body><script>if(document.documentElement.classList.contains('dark-mode'))document.body.classList.add('dark-mode');</script>\
 <aside class='sidebar'><a class='sidebar-brand' href='/'>Weld</a><nav>\
 <a class='nav' href='/'>Dashboards</a><a class='nav' href='/~projects'>Projects</a>\
-<a class='nav' href='/~projects'>Global Views</a><a class='nav' href='/~code-search/text'>Code Search</a></nav>\
+<a class='nav' href='/~pulls'>Pull Requests</a><a class='nav' href='/~issues'>Issues</a>\
+<a class='nav' href='/~builds'>Builds</a><a class='nav' href='/~packages'>Packages</a>\
+<a class='nav' href='/~code-search/text'>Code Search</a></nav>\
 <div class='sidebar-foot'>Weld 0.1.0 (P1)</div></aside>\
 <header class='topbar'><span class='crumb'><a href='/~projects'>Projects</a></span><span class='right'>{account} \
 <button class='ghost' id='theme' title='Toggle color mode'>☀/☾</button></span></header>\
