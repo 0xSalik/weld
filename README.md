@@ -7,15 +7,21 @@ UI, Git over HTTP/SSH, CI/CD with a compatible `.onedev-buildspec.yml`.
 > Name: **Weld** (ADR-0000). The old `.onedev-buildspec.yml` filename
 > and old REST/`~` URL shapes are kept only as compatibility shims.
 
-Status: P0 done; P1 foundations landed (workspace, SQLite, auth, projects,
-UI shell, bare-repo creation). See `docs/PROGRESS.md`
-and the phased roadmap in `PROMPT.md` §12. Reference repo (read-only):
+Status: phases P0–P11 implemented in one standard build (no editions).
+Git smart-HTTP, PRs, issues/boards/query, CI/CD + agent binary, code
+search, packages (OCI v2/generic/npm/PyPI), workspaces + web terminal,
+AI chat/MCP/`tod` CLI, cluster registry, storage, dashboards, audit.
+Known gaps are listed honestly in `docs/PROGRESS.md` (SSH transport,
+LFS, k8s execution, native non-OCI package protocols, DB migration).
+See `docs/ADMIN.md` for operations. Reference repo (read-only):
 `~/reference-server`. Specs live in `docs/spec/`, decisions in `docs/adr/`.
 
-## Build (once P1 lands)
+## Build & run
 
 ```sh
-cargo build --workspace
+cargo build --release --workspace   # weld (7 MB), weld-agent, tod
 cargo test --workspace
-cargo run -p weld   # serves http://127.0.0.1:6610
+./target/release/weld               # http://127.0.0.1:6610
+bash scripts/smoke.sh               # end-to-end smoke
+bash scripts/bench.sh               # startup/RSS measurement
 ```

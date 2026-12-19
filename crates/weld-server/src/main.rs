@@ -4235,6 +4235,66 @@ fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Import projects from an old server's `site/projects` directory tree:
+/// each numeric subdir holding a bare repo becomes a Weld project whose
+/// bare repo is copied to `<data>/site/projects/<new-id>.git`.
+fn import_old_projects(
+    db: &Db,
+    data_dir: &std::path::Path,
+    root: &std::path::Path,
+) -> Result<usize, String> {
+    let mut imported = 0;
+    let mut names: Vec<_> = std::fs::read_dir(root)
+        .map_err(|e| format!("cannot read {}: {e}", root.display()))?
+        .filter_map(|e| e.ok())
+        .collect();
+    names.sort_by_key(|e| e.path());
+    for entry in names {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        // Find a bare repo: the dir itself, or a child containing HEAD+objects.
+        let candidates = [dir.clone(), dir.join("git"), dir.join("repository")];
+        let Some(repo) = candidates
+            .iter()
+            .find(|c| c.join("HEAD").exists() && c.join("objects").exists())
+        else {
+            continue;
+        };
+        let id_label = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let project_name = format!("imported-{id_label}");
+        let project =
+            db.create_project(&project_name, None, &format!("imported from {id_label}"))?;
+        let dest = weld_git::bare_path(data_dir, project.id);
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        copy_dir_recursive(repo, &dest)?;
+        imported += 1;
+        println!("imported {id_label} -> {} (repo {:?})", project.path, dest);
+    }
+    Ok(imported)
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -4245,7 +4305,14 @@ async fn main() {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
-    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("run");
+    // Subcommand may appear before or after flags (e.g. `--data-dir X import <path>`).
+    let cmd = if args.iter().any(|a| a == "import") {
+        "import"
+    } else if args.iter().any(|a| a == "check") {
+        "check"
+    } else {
+        "run"
+    };
     let cfg = config_from_args();
 
     if let Err(e) = weld_git::ensure_git() {
@@ -4268,6 +4335,27 @@ async fn main() {
             db_path.display()
         );
         return;
+    }
+
+    if cmd == "import" {
+        let src_pos = args
+            .iter()
+            .position(|a| a == "import")
+            .and_then(|i| args.get(i + 1));
+        let Some(src) = src_pos else {
+            eprintln!("usage: weld import <old-site-projects-dir>");
+            std::process::exit(2);
+        };
+        match import_old_projects(&db, &cfg.data_dir, std::path::Path::new(src)) {
+            Ok(n) => {
+                println!("import complete: {n} project(s)");
+                return;
+            }
+            Err(e) => {
+                eprintln!("import failed: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     // Register this node in the cluster table (first registered = leader).

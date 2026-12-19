@@ -1,0 +1,18 @@
+[Unit]
+Description=Weld git/CI server
+After=network.target
+
+[Service]
+Type=simple
+User=weld
+Group=weld
+Environment=WELD_DATA_DIR=/var/lib/weld
+Environment=WELD_BIND=127.0.0.1
+Environment=WELD_HTTP_PORT=6610
+ExecStart=/usr/local/bin/weld
+Restart=on-failure
+# Weld needs git on PATH for repository operations.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=multi-user.target

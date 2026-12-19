@@ -1,0 +1,10 @@
+image:
+  repository: weld
+  tag: latest
+service:
+  type: ClusterIP
+  port: 6610
+persistence:
+  size: 10Gi
+env:
+  WELD_HTTP_PORT: "6610"

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: weld
+description: Weld git hosting and CI server
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
