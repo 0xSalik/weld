@@ -26,6 +26,27 @@ pub struct Job {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub image: Option<String>,
+    /// Trigger specs, e.g. ["push:main"], ["push:*"], ["branch:main"].
+    /// Empty = manual runs only.
+    #[serde(default)]
+    pub triggers: Vec<String>,
+}
+
+/// Does this job trigger on a push to `branch`?
+pub fn triggered_on(job: &Job, branch: &str) -> bool {
+    job.triggers.iter().any(|t| {
+        let t = t.trim();
+        if t == "push" || t == "branch" {
+            return true;
+        }
+        if let Some(pat) = t
+            .strip_prefix("push:")
+            .or_else(|| t.strip_prefix("branch:"))
+        {
+            return pat == "*" || pat == branch;
+        }
+        false
+    })
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -374,6 +395,17 @@ jobs:
         assert!(log.contains("building-7"), "log: {log}");
         assert!(arts.join("out.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trigger_matching() {
+        let spec = parse_buildspec("jobs:\n- name: ci\n  triggers: [\"push:main\"]\n  steps: []\n")
+            .unwrap();
+        let job = &spec.jobs[0];
+        assert!(triggered_on(job, "main"));
+        assert!(!triggered_on(job, "dev"));
+        let spec2 = parse_buildspec("jobs:\n- name: ci\n  steps: []\n").unwrap();
+        assert!(!triggered_on(&spec2.jobs[0], "main"));
     }
 
     #[test]

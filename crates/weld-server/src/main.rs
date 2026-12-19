@@ -19,6 +19,7 @@ struct AppState {
     db: Arc<Mutex<Db>>,
     data_dir: PathBuf,
     requests: Arc<Mutex<u64>>,
+    port: u16,
 }
 
 struct Config {
@@ -292,6 +293,7 @@ async fn create_project(
     if let Err(e) = weld_git::init_bare(&bare) {
         return err_page(&s, &headers, &e).into_response();
     }
+    write_hook_files(&s.data_dir, s.port, project.id);
     let _ = user;
     Redirect::to(&format!("/projects/{}/~files", project.path)).into_response()
 }
@@ -3710,6 +3712,132 @@ async fn audit_page(State(s): State<AppState>, headers: HeaderMap) -> Html<Strin
     ))
 }
 
+fn hook_secret() -> String {
+    std::env::var("WELD_HOOK_SECRET").unwrap_or_default()
+}
+
+/// Install post-receive + pre-receive hooks into a bare repo.
+/// post-receive notifies `/internal/push` (CI triggers);
+/// pre-receive enforces branch protection rules from `weld-protection.conf`.
+fn write_hook_files(data_dir: &std::path::Path, port: u16, project_id: i64) {
+    let bare = weld_git::bare_path(data_dir, project_id);
+    let hooks = bare.join("hooks");
+    if std::fs::create_dir_all(&hooks).is_err() {
+        return;
+    }
+    let conf = format!(
+        "WELD_PORT={port}\nWELD_PROJECT_ID={project_id}\nWELD_HOOK_SECRET={}\n",
+        hook_secret()
+    );
+    let _ = std::fs::write(bare.join("weld-hook.conf"), conf);
+    let post_receive = r#"#!/bin/sh
+CONF="$(dirname "$0")/../weld-hook.conf"
+. "$CONF" 2>/dev/null || exit 0
+[ -n "$WELD_HOOK_SECRET" ] || exit 0
+while read -r old new ref; do
+  curl -s -m 5 -H "X-Weld-Hook-Secret: $WELD_HOOK_SECRET" -H "Content-Type: application/json" \
+    -d "{\"project_id\":$WELD_PROJECT_ID,\"ref\":\"$ref\",\"new\":\"$new\"}" \
+    "http://127.0.0.1:$WELD_PORT/internal/push" >/dev/null 2>&1 || true
+done
+exit 0
+"#;
+    let pre_receive = r#"#!/bin/sh
+CONF="$(dirname "$0")/../weld-protection.conf"
+[ -f "$CONF" ] || exit 0
+# weld-protection.conf lines: <branch-pattern-glob> <forbid-force-push:0|1>
+while read -r old new ref; do
+  branch=$(printf '%s' "$ref" | sed 's|^refs/heads/||')
+  [ "$branch" = "$ref" ] && continue
+  while read -r pat forbid; do
+    case "$pat" in (''|'#'*) continue;; esac
+    case "$branch" in $pat)
+      if [ "$forbid" = "1" ] && [ "$old" != "0000000000000000000000000000000000000000" ]; then
+        if ! git merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
+          echo "weld: force-push to protected branch '$branch' rejected" >&2
+          exit 1
+        fi
+      fi
+      ;;
+    esac
+  done < "$CONF"
+done
+exit 0
+"#;
+    for (name, script) in [("post-receive", post_receive), ("pre-receive", pre_receive)] {
+        let path = hooks.join(name);
+        if std::fs::write(&path, script).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PushHook {
+    project_id: i64,
+    #[serde(rename = "ref")]
+    ref_name: String,
+    new: String,
+}
+
+async fn internal_push(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<PushHook>,
+) -> Response {
+    let secret = hook_secret();
+    if secret.is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            "push triggers disabled (no WELD_HOOK_SECRET)",
+        )
+            .into_response();
+    }
+    let given = headers
+        .get("x-weld-hook-secret")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if given != secret {
+        return (StatusCode::UNAUTHORIZED, "bad hook secret").into_response();
+    }
+    let Some(branch) = f.ref_name.strip_prefix("refs/heads/") else {
+        return axum::Json(serde_json::json!({"triggered": 0})).into_response();
+    };
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.list_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.id == f.project_id)
+    };
+    let Some(p) = project else {
+        return (StatusCode::NOT_FOUND, "project not found").into_response();
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let spec_text = weld_git::show_file(&bare, &f.new, ".onedev-buildspec.yml").unwrap_or_default();
+    let spec = match weld_ci::parse_buildspec(&spec_text) {
+        Ok(sp) => sp,
+        Err(_) => return axum::Json(serde_json::json!({"triggered": 0})).into_response(),
+    };
+    let mut triggered = 0;
+    for job in &spec.jobs {
+        if weld_ci::triggered_on(job, branch) {
+            let created = {
+                let db = s.db.lock().unwrap();
+                db.create_build(p.id, &job.name, branch, &f.new, "server-shell")
+            };
+            if let Ok(b) = created {
+                spawn_server_build(s.clone(), b);
+                triggered += 1;
+            }
+        }
+    }
+    axum::Json(serde_json::json!({"triggered": triggered})).into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -4186,6 +4314,7 @@ fn router(state: AppState) -> Router {
         .route("/projects/{name}/~storage/cleanup", post(storage_cleanup))
         .route("/~dashboards", get(dashboards_page).post(dashboard_create))
         .route("/~admin/audit", get(audit_page))
+        .route("/internal/push", post(internal_push))
         .route("/~code-search/text", get(code_search_text))
         .route("/~code-search/files", get(code_search_files))
         .route("/~code-search/symbols", get(code_search_symbols))
@@ -4358,6 +4487,13 @@ async fn main() {
         }
     }
 
+    // Refresh git hooks (port/secret may have changed) for every project.
+    if let Ok(projects) = db.list_projects() {
+        for p in &projects {
+            write_hook_files(&cfg.data_dir, cfg.port, p.id);
+        }
+    }
+
     // Register this node in the cluster table (first registered = leader).
     {
         let node_name = std::env::var("WELD_NODE_NAME").unwrap_or_else(|_| "local-1".to_string());
@@ -4368,6 +4504,7 @@ async fn main() {
         db: Arc::new(Mutex::new(db)),
         data_dir: cfg.data_dir.clone(),
         requests: Arc::new(Mutex::new(0)),
+        port: cfg.port,
     };
     let app = router(state);
     let addr = format!("{}:{}", cfg.bind, cfg.port);
