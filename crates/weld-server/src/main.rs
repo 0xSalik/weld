@@ -3,7 +3,7 @@
 
 use axum::{
     body::{Body, Bytes},
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -850,6 +850,614 @@ async fn code_comment_resolve(
     Redirect::to(&format!("/projects/{}/~code-comments", name)).into_response()
 }
 
+#[derive(Deserialize)]
+struct QueryParam {
+    q: Option<String>,
+}
+
+fn issue_map(s: &AppState, i: &weld_db::Issue) -> std::collections::HashMap<String, String> {
+    let mut m = std::collections::HashMap::new();
+    m.insert("Title".into(), i.title.clone());
+    m.insert("State".into(), i.state.clone());
+    m.insert("Labels".into(), i.labels.clone());
+    m.insert("Body".into(), i.body.clone());
+    m.insert("Number".into(), i.number.to_string());
+    let author =
+        s.db.lock()
+            .map(|db| db.user_by_id(i.author_id).ok().flatten().map(|u| u.name))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    m.insert("Author".into(), author);
+    m
+}
+
+fn filter_issues(
+    s: &AppState,
+    issues: Vec<weld_db::Issue>,
+    q: Option<&str>,
+    user_name: Option<&str>,
+) -> Result<Vec<weld_db::Issue>, String> {
+    let Some(text) = q.filter(|t| !t.trim().is_empty()) else {
+        return Ok(issues);
+    };
+    let query = weld_query::parse(text)?;
+    let mut out: Vec<weld_db::Issue> = issues
+        .into_iter()
+        .filter(|i| weld_query::query_matches(&query, &issue_map(s, i), user_name))
+        .collect();
+    if let Some((field, desc)) = &query.order_by {
+        out.sort_by(|a, b| {
+            let ka = issue_map(s, a).get(field).cloned().unwrap_or_default();
+            let kb = issue_map(s, b).get(field).cloned().unwrap_or_default();
+            if *desc {
+                kb.cmp(&ka)
+            } else {
+                ka.cmp(&kb)
+            }
+        });
+    }
+    Ok(out)
+}
+
+fn lookup_project(s: &AppState, name: &str) -> Result<weld_db::Project, String> {
+    let db = s.db.lock().map_err(|e| e.to_string())?;
+    db.project_by_path(name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Project not found.".to_string())
+}
+
+fn lookup_issue(
+    s: &AppState,
+    name: &str,
+    number: i64,
+) -> Result<(weld_db::Project, weld_db::Issue), String> {
+    let p = lookup_project(s, name)?;
+    let db = s.db.lock().map_err(|e| e.to_string())?;
+    let i = db
+        .issue_by_number(p.id, number)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Issue not found.".to_string())?;
+    Ok((p, i))
+}
+
+#[derive(Deserialize)]
+struct IssueForm {
+    title: String,
+    body: String,
+    labels: String,
+}
+
+async fn issues_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(qp): Query<QueryParam>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let all = {
+        let db = s.db.lock().unwrap();
+        db.list_issues(Some(p.id)).unwrap_or_default()
+    };
+    let filtered = match filter_issues(
+        &s,
+        all,
+        qp.q.as_deref(),
+        user.as_ref().map(|u| u.name.as_str()),
+    ) {
+        Ok(v) => v,
+        Err(e) => return err_page(&s, &headers, &format!("query error: {e}")).into_response(),
+    };
+    let rows: String = filtered
+        .iter()
+        .map(|i| format!(
+            "<tr><td><a href='/projects/{}/~issues/{}'>#{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            weld_web::esc(&p.path),
+            i.number,
+            i.number,
+            weld_web::esc(&i.title),
+            weld_web::esc(&i.labels),
+            weld_web::esc(&i.state)
+        ))
+        .collect();
+    let saved = match &user {
+        Some(u) => {
+            let db = s.db.lock().unwrap();
+            db.saved_queries(u.id, "issues").unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    let saved_rows: String = saved
+        .iter()
+        .map(|(n, q)| {
+            format!(
+                "<li>{} — <code>{}</code></li>",
+                weld_web::esc(n),
+                weld_web::esc(q)
+            )
+        })
+        .collect();
+    let body = format!(
+        "<div class='card'><h1>Issues — {}</h1>\
+<form method='get' action='/projects/{}/~issues'><input name='q' value='{}' placeholder='Query e.g. \"State\" is \"Open\"'><button>Search</button></form>\
+<p><a href='/projects/{}/~boards'>Boards</a> · <a href='/projects/{}/~iterations'>Iterations</a> · <a href='/projects/{}/~service-desk'>Service desk</a></p>\
+<form method='post' action='/projects/{}/~issues'>\
+<div class='row'><label>Title</label><input name='title' required></div>\
+<div class='row'><label>Body</label><textarea name='body' rows='3'></textarea></div>\
+<div class='row'><label>Labels (comma separated)</label><input name='labels'></div>\
+<button>Create issue</button></form>\
+<table><thead><tr><th>#</th><th>Title</th><th>Labels</th><th>State</th></tr></thead><tbody>{rows}</tbody></table>\
+<h2>Saved queries</h2><ul>{saved_rows}</ul>\
+<form method='post' action='/~saved-queries'><input type='hidden' name='kind' value='issues'>\
+<input name='name' placeholder='name' required> <input name='query_text' placeholder='query' required> <button>Save query</button></form></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path),
+        weld_web::esc(qp.q.as_deref().unwrap_or("")),
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Issues",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn issues_global(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<QueryParam>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let all = {
+        let db = s.db.lock().unwrap();
+        db.list_issues(None).unwrap_or_default()
+    };
+    let filtered = match filter_issues(
+        &s,
+        all,
+        qp.q.as_deref(),
+        user.as_ref().map(|u| u.name.as_str()),
+    ) {
+        Ok(v) => v,
+        Err(e) => return err_page(&s, &headers, &format!("query error: {e}")).into_response(),
+    };
+    let rows: String = filtered
+        .iter()
+        .map(|i| {
+            format!(
+                "<tr><td>{} #{}</td><td>{}</td><td>{}</td></tr>",
+                i.project_id,
+                i.number,
+                weld_web::esc(&i.title),
+                weld_web::esc(&i.state)
+            )
+        })
+        .collect();
+    Html(weld_web::page(
+        "Issues",
+        user.as_ref().map(|u| u.name.as_str()),
+        &format!("<div class='card'><h1>Issues</h1><form method='get' action='/~issues'><input name='q' placeholder='Query'></form><table><tbody>{rows}</tbody></table></div>"),
+    ))
+    .into_response()
+}
+
+async fn issue_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<IssueForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let created = {
+        let db = s.db.lock().unwrap();
+        db.create_issue(p.id, f.title.trim(), &f.body, &f.labels, user.id)
+    };
+    match created {
+        Ok(i) => {
+            Redirect::to(&format!("/projects/{}/~issues/{}", p.path, i.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn issue_detail(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let (p, i) = match lookup_issue(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let (comments, work_total, iterations) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.issue_comments(i.id).unwrap_or_default(),
+            db.issue_work_total(i.id).unwrap_or(0),
+            db.list_iterations(p.id).unwrap_or_default(),
+        )
+    };
+    let comment_items: String = comments
+        .iter()
+        .map(|c| format!("<li>{}</li>", weld_web::esc(c)))
+        .collect();
+    let state_opts: String = weld_db::ISSUE_STATES
+        .iter()
+        .map(|st| {
+            format!(
+                "<option{}>{}</option>",
+                if *st == i.state { " selected" } else { "" },
+                st
+            )
+        })
+        .collect();
+    let iter_opts: String = iterations
+        .iter()
+        .map(|it| {
+            format!(
+                "<option value='{}'{}>{}</option>",
+                it.id,
+                if i.iteration_id == Some(it.id) {
+                    " selected"
+                } else {
+                    ""
+                },
+                weld_web::esc(&it.name)
+            )
+        })
+        .collect();
+    let body = format!(
+        "<div class='card'><h1>#{} {}</h1><p><b>{}</b> · labels: {} · logged: {} min</p><p>{}</p>\
+<h2>Comments</h2><ul>{comment_items}</ul>\
+<form method='post' action='/projects/{}/~issues/{}/comments'><div class='row'><textarea name='body' rows='3' required></textarea></div><button>Comment</button></form>\
+<h2>Update</h2><form method='post' action='/projects/{}/~issues/{}/update'>\
+<label>State</label><select name='state'>{state_opts}</select> \
+<label>Labels</label><input name='labels' value='{}'> \
+<label>Assignee (username)</label><input name='assignee' value='{}'> \
+<label>Iteration</label><select name='iteration_id'><option value=''>None</option>{iter_opts}</select> \
+<button>Save</button></form>\
+<h2>Log time</h2><form method='post' action='/projects/{}/~issues/{}/work'>\
+<input name='minutes' type='number' min='0' placeholder='minutes' required> <input name='note' placeholder='note'> <button>Log work</button></form></div>",
+        i.number,
+        weld_web::esc(&i.title),
+        weld_web::esc(&i.state),
+        weld_web::esc(&i.labels),
+        work_total,
+        weld_web::esc(&i.body),
+        weld_web::esc(&p.path),
+        i.number,
+        weld_web::esc(&p.path),
+        i.number,
+        weld_web::esc(&i.labels),
+        "",
+        weld_web::esc(&p.path),
+        i.number,
+    );
+    Html(weld_web::page(
+        "Issue",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct IssueUpdateForm {
+    state: String,
+    labels: String,
+    assignee: String,
+    iteration_id: String,
+}
+
+async fn issue_update(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    Form(f): Form<IssueUpdateForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let (p, i) = match lookup_issue(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let (assignee_id, iteration_id) = {
+        let db = s.db.lock().unwrap();
+        let aid = if f.assignee.trim().is_empty() {
+            None
+        } else {
+            db.user_by_name(f.assignee.trim())
+                .ok()
+                .flatten()
+                .map(|u| u.id)
+        };
+        let iid = f.iteration_id.trim().parse::<i64>().ok().filter(|v| *v > 0);
+        (aid, iid)
+    };
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .update_issue(i.id, &f.state, &f.labels, assignee_id, iteration_id);
+    Redirect::to(&format!("/projects/{}/~issues/{}", p.path, i.number)).into_response()
+}
+
+async fn issue_comment(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    Form(f): Form<BodyForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    match lookup_issue(&s, &name, number) {
+        Ok((p, i)) => {
+            let _ =
+                s.db.lock()
+                    .unwrap()
+                    .add_issue_comment(i.id, user.id, &f.body);
+            Redirect::to(&format!("/projects/{}/~issues/{}", p.path, i.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkForm {
+    minutes: i64,
+    note: String,
+}
+
+async fn issue_work(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    Form(f): Form<WorkForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    match lookup_issue(&s, &name, number) {
+        Ok((p, i)) => {
+            let _ =
+                s.db.lock()
+                    .unwrap()
+                    .add_issue_work(i.id, user.id, f.minutes.max(0), &f.note);
+            Redirect::to(&format!("/projects/{}/~issues/{}", p.path, i.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn boards_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let issues = {
+        let db = s.db.lock().unwrap();
+        db.list_issues(Some(p.id)).unwrap_or_default()
+    };
+    let mut cols = String::new();
+    for state in weld_db::ISSUE_STATES {
+        let cards: String = issues
+            .iter()
+            .filter(|i| i.state == state)
+            .map(|i| {
+                let opts: String = weld_db::ISSUE_STATES
+                    .iter()
+                    .map(|st| format!("<option{}>{}</option>", if *st == state { " selected" } else { "" }, st))
+                    .collect();
+                format!(
+                    "<div style='border:1px solid #36364F;border-radius:8px;padding:10px;margin:8px 0'>\
+<a href='/projects/{}/~issues/{}'>#{} {}</a><div class='muted'>{}</div>\
+<form method='post' action='/projects/{}/~issues/{}/update'><input type='hidden' name='labels' value='{}'><input type='hidden' name='assignee' value=''><input type='hidden' name='iteration_id' value=''>\
+<select name='state'>{opts}</select><button>Move</button></form></div>",
+                    weld_web::esc(&p.path),
+                    i.number,
+                    i.number,
+                    weld_web::esc(&i.title),
+                    weld_web::esc(&i.labels),
+                    weld_web::esc(&p.path),
+                    i.number,
+                    weld_web::esc(&i.labels)
+                )
+            })
+            .collect();
+        cols.push_str(&format!("<div style='flex:1;min-width:200px;border-top:3px solid #3699FF;padding:8px'><h3>{}</h3>{cards}</div>", weld_web::esc(state)));
+    }
+    let body = format!(
+        "<div class='card'><h1>Boards — {}</h1><div style='display:flex;gap:12px;overflow-x:auto'>{cols}</div></div>",
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Boards",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn iterations_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let (iters, issues) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.list_iterations(p.id).unwrap_or_default(),
+            db.list_issues(Some(p.id)).unwrap_or_default(),
+        )
+    };
+    let mut rows = String::new();
+    for it in &iters {
+        let count = issues
+            .iter()
+            .filter(|i| i.iteration_id == Some(it.id))
+            .count();
+        rows.push_str(&format!(
+            "<li>{} ({} issues)</li>",
+            weld_web::esc(&it.name),
+            count
+        ));
+    }
+    let body = format!(
+        "<div class='card'><h1>Iterations — {}</h1><ul>{rows}</ul>\
+<form method='post' action='/projects/{}/~iterations'><input name='name' required placeholder='Iteration name'><button>Create iteration</button></form></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Iterations",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct NameForm {
+    name: String,
+}
+
+async fn iteration_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<NameForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    match lookup_project(&s, &name) {
+        Ok(p) => {
+            let _ = s.db.lock().unwrap().create_iteration(p.id, f.name.trim());
+            Redirect::to(&format!("/projects/{}/~iterations", p.path)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SavedQueryForm {
+    kind: String,
+    name: String,
+    query_text: String,
+}
+
+async fn saved_query_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<SavedQueryForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .save_query(user.id, &f.kind, &f.name, &f.query_text);
+    Redirect::to("/~issues").into_response()
+}
+
+async fn service_desk_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let body = format!(
+        "<div class='card'><h1>Service desk — {}</h1>\
+<p class='muted'>Inbound mail creates issues here (simulated: this form is the mail-ingestion endpoint used in tests).</p>\
+<form method='post' action='/projects/{}/~service-desk'>\
+<div class='row'><label>From email</label><input name='from_email' type='email' required></div>\
+<div class='row'><label>Subject</label><input name='title' required></div>\
+<div class='row'><label>Body</label><textarea name='body' rows='4' required></textarea></div>\
+<button>Create issue from mail</button></form></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Service desk",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ServiceDeskForm {
+    from_email: String,
+    title: String,
+    body: String,
+}
+
+async fn service_desk_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<ServiceDeskForm>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let author = {
+        let db = s.db.lock().unwrap();
+        db.system_user("service-desk")
+    };
+    let author = match author {
+        Ok(u) => u,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let body = format!("From: {}\n\n{}", f.from_email, f.body);
+    let created = {
+        let db = s.db.lock().unwrap();
+        db.create_issue(p.id, f.title.trim(), &body, "service-desk", author.id)
+    };
+    match created {
+        Ok(i) => {
+            Redirect::to(&format!("/projects/{}/~issues/{}", p.path, i.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -1271,6 +1879,31 @@ fn router(state: AppState) -> Router {
         .route(
             "/projects/{name}/~code-comments/{id}/resolve",
             post(code_comment_resolve),
+        )
+        .route("/~issues", get(issues_global))
+        .route("/~saved-queries", post(saved_query_create))
+        .route(
+            "/projects/{name}/~issues",
+            get(issues_list).post(issue_create),
+        )
+        .route("/projects/{name}/~issues/{number}", get(issue_detail))
+        .route(
+            "/projects/{name}/~issues/{number}/comments",
+            post(issue_comment),
+        )
+        .route(
+            "/projects/{name}/~issues/{number}/update",
+            post(issue_update),
+        )
+        .route("/projects/{name}/~issues/{number}/work", post(issue_work))
+        .route("/projects/{name}/~boards", get(boards_page))
+        .route(
+            "/projects/{name}/~iterations",
+            get(iterations_page).post(iteration_create),
+        )
+        .route(
+            "/projects/{name}/~service-desk",
+            get(service_desk_page).post(service_desk_create),
         )
         .fallback(git_fallback)
         .layer(axum::middleware::from_fn_with_state(

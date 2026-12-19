@@ -5,6 +5,7 @@ use std::path::Path;
 
 pub const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 pub const MIGRATION_0002: &str = include_str!("../migrations/0002_pulls.sql");
+pub const MIGRATION_0003: &str = include_str!("../migrations/0003_issues.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -54,6 +55,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0002)
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0003)
             .map_err(|e| e.to_string())
     }
 
@@ -92,6 +96,27 @@ impl Db {
             return row.map(Some).map_err(|e| e.to_string());
         }
         Ok(None)
+    }
+
+    pub fn user_by_id(&self, id: i64) -> Result<Option<User>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,name,email,pass_hash FROM users WHERE id=?1")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![id], |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    email: r.get(2)?,
+                    pass_hash: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
     }
 
     pub fn create_session(&self, token: &str, user_id: i64) -> Result<(), String> {
@@ -466,6 +491,235 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Issue {
+    pub id: i64,
+    pub project_id: i64,
+    pub number: i64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub labels: String,
+    pub author_id: i64,
+    pub assignee_id: Option<i64>,
+    pub iteration_id: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Iteration {
+    pub id: i64,
+    pub project_id: i64,
+    pub name: String,
+}
+
+pub const ISSUE_STATES: [&str; 5] = ["Open", "Committed", "Test Ready", "Released", "Closed"];
+
+fn issue_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Issue> {
+    Ok(Issue {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        number: r.get(2)?,
+        title: r.get(3)?,
+        body: r.get(4)?,
+        state: r.get(5)?,
+        labels: r.get(6)?,
+        author_id: r.get(7)?,
+        assignee_id: r.get(8)?,
+        iteration_id: r.get(9)?,
+    })
+}
+
+impl Db {
+    pub fn create_issue(
+        &self,
+        project_id: i64,
+        title: &str,
+        body: &str,
+        labels: &str,
+        author_id: i64,
+    ) -> Result<Issue, String> {
+        let number = self.allocate_number(project_id)?;
+        self.conn.execute(
+            "INSERT INTO issues(project_id,number,title,body,labels,author_id) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![project_id, number, title, body, labels, author_id],
+        ).map_err(|e| e.to_string())?;
+        self.issue_by_number(project_id, number)?
+            .ok_or_else(|| "issue vanished".into())
+    }
+    pub fn issue_by_number(&self, project_id: i64, number: i64) -> Result<Option<Issue>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM issues WHERE project_id=?1 AND number=?2")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![project_id, number], issue_from_row)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn issue_by_id(&self, id: i64) -> Result<Option<Issue>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM issues WHERE id=?1")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![id], issue_from_row)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn list_issues(&self, project_id: Option<i64>) -> Result<Vec<Issue>, String> {
+        let sql = match project_id {
+            Some(_) => "SELECT * FROM issues WHERE project_id=?1 ORDER BY number DESC",
+            None => "SELECT * FROM issues ORDER BY id DESC LIMIT 200",
+        };
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows: Vec<Issue> = if let Some(pid) = project_id {
+            stmt.query_map(params![pid], issue_from_row)
+        } else {
+            stmt.query_map([], issue_from_row)
+        }
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+    pub fn update_issue(
+        &self,
+        id: i64,
+        state: &str,
+        labels: &str,
+        assignee_id: Option<i64>,
+        iteration_id: Option<i64>,
+    ) -> Result<(), String> {
+        self.conn.execute("UPDATE issues SET state=?1, labels=?2, assignee_id=?3, iteration_id=?4 WHERE id=?5", params![state, labels, assignee_id, iteration_id, id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn add_issue_comment(&self, issue_id: i64, user_id: i64, body: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO issue_comments(issue_id,user_id,body) VALUES(?1,?2,?3)",
+                params![issue_id, user_id, body],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn issue_comments(&self, issue_id: i64) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT body FROM issue_comments WHERE issue_id=?1 ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![issue_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn create_iteration(&self, project_id: i64, name: &str) -> Result<Iteration, String> {
+        self.conn
+            .execute(
+                "INSERT INTO iterations(project_id,name) VALUES(?1,?2)",
+                params![project_id, name],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Iteration {
+            id: self.conn.last_insert_rowid(),
+            project_id,
+            name: name.to_string(),
+        })
+    }
+    pub fn list_iterations(&self, project_id: i64) -> Result<Vec<Iteration>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,project_id,name FROM iterations WHERE project_id=?1 ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                Ok(Iteration {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    name: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn add_issue_work(
+        &self,
+        issue_id: i64,
+        user_id: i64,
+        minutes: i64,
+        note: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO issue_work(issue_id,user_id,minutes,note) VALUES(?1,?2,?3,?4)",
+                params![issue_id, user_id, minutes, note],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn issue_work_total(&self, issue_id: i64) -> Result<i64, String> {
+        self.conn
+            .query_row(
+                "SELECT COALESCE(SUM(minutes),0) FROM issue_work WHERE issue_id=?1",
+                params![issue_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+    pub fn save_query(
+        &self,
+        user_id: i64,
+        kind: &str,
+        name: &str,
+        query_text: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO saved_queries(user_id,kind,name,query_text) VALUES(?1,?2,?3,?4)",
+                params![user_id, kind, name, query_text],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn saved_queries(&self, user_id: i64, kind: &str) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self.conn.prepare("SELECT name,query_text FROM saved_queries WHERE user_id=?1 AND kind=?2 ORDER BY id").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id, kind], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    /// Find-or-create a system user (service desk inbound mail author).
+    pub fn system_user(&self, name: &str) -> Result<User, String> {
+        if let Some(u) = self.user_by_name(name)? {
+            return Ok(u);
+        }
+        self.create_user(
+            name,
+            &format!("{name}@weld.invalid"),
+            "!", /* locked: cannot log in */
+        )
     }
 }
 

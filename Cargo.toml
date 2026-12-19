@@ -5,6 +5,7 @@ members = [
     "crates/weld-db",
     "crates/weld-git",
     "crates/weld-web",
+    "crates/weld-query",
     "crates/weld-server",
 ]
 

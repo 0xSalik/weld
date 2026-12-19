@@ -973,6 +973,7 @@ dependencies = [
  "weld-auth",
  "weld-db",
  "weld-git",
+ "weld-query",
  "weld-web",
 ]
 
@@ -994,6 +995,10 @@ dependencies = [
 
 [[package]]
 name = "weld-git"
+version = "0.1.0"
+
+[[package]]
+name = "weld-query"
 version = "0.1.0"
 
 [[package]]
