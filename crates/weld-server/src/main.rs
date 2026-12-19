@@ -711,6 +711,28 @@ async fn pull_merge(
     };
     match lookup_pull(&s, &name, number) {
         Ok((p, pr)) => {
+            // Branch-protection approval gate.
+            let required = {
+                let db = s.db.lock().unwrap();
+                let rules = db.list_protection(p.id).unwrap_or_default();
+                rules
+                    .iter()
+                    .filter(|r| pattern_matches(&r.pattern, &pr.target_branch))
+                    .map(|r| r.required_approvals)
+                    .max()
+                    .unwrap_or(0)
+            };
+            if required > 0 {
+                let approvals = s.db.lock().unwrap().pr_approval_count(pr.id).unwrap_or(0);
+                if approvals < required {
+                    return err_page(
+                        &s,
+                        &headers,
+                        &format!("merge blocked by branch protection: {approvals}/{required} required approvals"),
+                    )
+                    .into_response();
+                }
+            }
             let bare = weld_git::bare_path(&s.data_dir, p.id);
             match weld_git::merge_pull(
                 &bare,
@@ -3838,6 +3860,130 @@ async fn internal_push(
     axum::Json(serde_json::json!({"triggered": triggered})).into_response()
 }
 
+fn pattern_matches(pattern: &str, branch: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return branch.starts_with(prefix);
+    }
+    pattern == branch
+}
+
+fn write_protection_conf(db: &Db, data_dir: &std::path::Path, project_id: i64) {
+    let rules = db.list_protection(project_id).unwrap_or_default();
+    let content: String = rules
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {}\n",
+                r.pattern,
+                if r.forbid_force_push { 1 } else { 0 }
+            )
+        })
+        .collect();
+    let bare = weld_git::bare_path(data_dir, project_id);
+    let _ = std::fs::write(bare.join("weld-protection.conf"), content);
+}
+
+#[derive(Deserialize)]
+struct ProtectionForm {
+    pattern: String,
+    forbid_force_push: String,
+    required_approvals: i64,
+}
+
+async fn protection_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let rules = {
+        let db = s.db.lock().unwrap();
+        db.list_protection(p.id).unwrap_or_default()
+    };
+    let rows: String = rules
+        .iter()
+        .map(|r| format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td><form method='post' action='/projects/{}/~settings/protection/{}/delete'><button class='ghost'>Delete</button></form></td></tr>",
+            weld_web::esc(&r.pattern),
+            if r.forbid_force_push { "yes" } else { "no" },
+            r.required_approvals,
+            weld_web::esc(&p.path),
+            r.id
+        ))
+        .collect();
+    let body = format!(
+        "<div class='card'><h1>Branch protection — {}</h1>\
+<p class='muted'>Force-push rejection is enforced by the pre-receive hook; required approvals gate PR merges.</p>\
+<form method='post' action='/projects/{}/~settings/protection'>\
+<div class='row'><label>Pattern (e.g. main, release/*, *)</label><input name='pattern' required></div>\
+<div class='row'><label>Forbid force-push</label><select name='forbid_force_push'><option value='1'>yes</option><option value='0'>no</option></select></div>\
+<div class='row'><label>Required approvals</label><input name='required_approvals' type='number' value='0' min='0'></div>\
+<button>Save rule</button></form>\
+<table><thead><tr><th>Pattern</th><th>Forbid force-push</th><th>Required approvals</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Branch protection",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn protection_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<ProtectionForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    {
+        let db = s.db.lock().unwrap();
+        let _ = db.set_protection(
+            p.id,
+            f.pattern.trim(),
+            f.forbid_force_push == "1",
+            f.required_approvals,
+        );
+        write_protection_conf(&db, &s.data_dir, p.id);
+    }
+    Redirect::to(&format!("/projects/{}/~settings/protection", p.path)).into_response()
+}
+
+async fn protection_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, i64)>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    {
+        let db = s.db.lock().unwrap();
+        let _ = db.delete_protection(id);
+        write_protection_conf(&db, &s.data_dir, p.id);
+    }
+    Redirect::to(&format!("/projects/{}/~settings/protection", p.path)).into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -4315,6 +4461,14 @@ fn router(state: AppState) -> Router {
         .route("/~dashboards", get(dashboards_page).post(dashboard_create))
         .route("/~admin/audit", get(audit_page))
         .route("/internal/push", post(internal_push))
+        .route(
+            "/projects/{name}/~settings/protection",
+            get(protection_page).post(protection_create),
+        )
+        .route(
+            "/projects/{name}/~settings/protection/{id}/delete",
+            post(protection_delete),
+        )
         .route("/~code-search/text", get(code_search_text))
         .route("/~code-search/files", get(code_search_files))
         .route("/~code-search/symbols", get(code_search_symbols))
@@ -4491,6 +4645,7 @@ async fn main() {
     if let Ok(projects) = db.list_projects() {
         for p in &projects {
             write_hook_files(&cfg.data_dir, cfg.port, p.id);
+            write_protection_conf(&db, &cfg.data_dir, p.id);
         }
     }
 

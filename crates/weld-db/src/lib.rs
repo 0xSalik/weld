@@ -11,6 +11,7 @@ pub const MIGRATION_0005: &str = include_str!("../migrations/0005_packages.sql")
 pub const MIGRATION_0006: &str = include_str!("../migrations/0006_workspaces.sql");
 pub const MIGRATION_0007: &str = include_str!("../migrations/0007_ai.sql");
 pub const MIGRATION_0008: &str = include_str!("../migrations/0008_features.sql");
+pub const MIGRATION_0009: &str = include_str!("../migrations/0009_protection.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -78,6 +79,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0008)
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0009)
             .map_err(|e| e.to_string())
     }
 
@@ -1275,6 +1279,79 @@ impl Db {
             out.push(r.map_err(|e| e.to_string())?);
         }
         Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProtectionRule {
+    pub id: i64,
+    pub project_id: i64,
+    pub pattern: String,
+    pub forbid_force_push: bool,
+    pub required_approvals: i64,
+}
+
+impl Db {
+    pub fn set_protection(
+        &self,
+        project_id: i64,
+        pattern: &str,
+        forbid_force_push: bool,
+        required_approvals: i64,
+    ) -> Result<ProtectionRule, String> {
+        self.conn.execute(
+            "INSERT INTO branch_protection(project_id,pattern,forbid_force_push,required_approvals) VALUES(?1,?2,?3,?4) \
+             ON CONFLICT(project_id,pattern) DO UPDATE SET forbid_force_push=?3, required_approvals=?4",
+            params![project_id, pattern, forbid_force_push as i64, required_approvals.max(0)],
+        ).map_err(|e| e.to_string())?;
+        let id: i64 = self
+            .conn
+            .query_row(
+                "SELECT id FROM branch_protection WHERE project_id=?1 AND pattern=?2",
+                params![project_id, pattern],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(ProtectionRule {
+            id,
+            project_id,
+            pattern: pattern.to_string(),
+            forbid_force_push,
+            required_approvals: required_approvals.max(0),
+        })
+    }
+    pub fn list_protection(&self, project_id: i64) -> Result<Vec<ProtectionRule>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,pattern,forbid_force_push,required_approvals FROM branch_protection WHERE project_id=?1 ORDER BY pattern").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                Ok(ProtectionRule {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    pattern: r.get(2)?,
+                    forbid_force_push: r.get::<_, i64>(3)? != 0,
+                    required_approvals: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn delete_protection(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM branch_protection WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Distinct users whose latest review on this PR is an approval.
+    pub fn pr_approval_count(&self, pr_id: i64) -> Result<i64, String> {
+        self.conn.query_row(
+            "SELECT COUNT(DISTINCT user_id) FROM pr_reviews WHERE pr_id=?1 AND state='approved'",
+            params![pr_id],
+            |r| r.get(0),
+        ).map_err(|e| e.to_string())
     }
 }
 
