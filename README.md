@@ -125,7 +125,7 @@ graph TD
 | `weld-agent` | Standalone build agent binary (register/claim/run/report) |
 | `weld-query` | Shared query-language parser + evaluator |
 | `weld-search` | Code search over revisions (text/files/symbols, SLOC, trigrams) |
-| `weld-web` | App shell + design tokens (light/dark, from the reference CSS) |
+| `weld-web` | App shell + design system (adapted from [designs.here](https://designs.here) free designs: `--dh-*` tokens, pill nav, soft-well fields, badges; Apple-like blue/white light theme + dark) |
 | `weld-tod` | `tod` CLI binary (issues/pulls/builds/projects) |
 
 Key flows:
@@ -318,8 +318,11 @@ re-running them is safe on existing databases.
 ## Design decisions
 
 - **Server-rendered UI, no SPA.** Pages are string-built HTML with tiny
-  inline JS islands (theme, palette, log polling, terminal). Initial JS is
-  a few KB; light/dark themes are CSS variables applied before first paint.
+  inline JS islands (theme segmented control, palette, log polling,
+  terminal). Initial JS is a few KB; light/dark themes are CSS variables
+  applied before first paint. The design language (tokens, buttons,
+  fields, badges, side-nav pill) is adapted from the free
+  [designs.here](https://designs.here) library under its licence.
 - **SQLite (WAL) by default.** One file, no operational database; the same
   schema serves personal and small-team deployments. Postgres/MySQL are
   not currently supported backends.
