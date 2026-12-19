@@ -7,6 +7,7 @@ pub const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 pub const MIGRATION_0002: &str = include_str!("../migrations/0002_pulls.sql");
 pub const MIGRATION_0003: &str = include_str!("../migrations/0003_issues.sql");
 pub const MIGRATION_0004: &str = include_str!("../migrations/0004_builds.sql");
+pub const MIGRATION_0005: &str = include_str!("../migrations/0005_packages.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -62,6 +63,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0004)
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0005)
             .map_err(|e| e.to_string())
     }
 
@@ -884,6 +888,121 @@ impl Db {
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Pack {
+    pub id: i64,
+    pub project_id: i64,
+    pub format: String,
+    pub name: String,
+    pub version: String,
+    pub filename: String,
+    pub blob_sha256: String,
+    pub size: i64,
+}
+
+fn pack_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Pack> {
+    Ok(Pack {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        format: r.get(2)?,
+        name: r.get(3)?,
+        version: r.get(4)?,
+        filename: r.get(5)?,
+        blob_sha256: r.get(6)?,
+        size: r.get(7)?,
+    })
+}
+
+impl Db {
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_pack(
+        &self,
+        project_id: i64,
+        format: &str,
+        name: &str,
+        version: &str,
+        filename: &str,
+        sha256: &str,
+        size: i64,
+    ) -> Result<Pack, String> {
+        self.conn
+            .execute(
+                "INSERT INTO packs(project_id,format,name,version,filename,blob_sha256,size) VALUES(?1,?2,?3,?4,?5,?6,?7) \
+                 ON CONFLICT(project_id,format,name,version,filename) DO UPDATE SET blob_sha256=?6, size=?7",
+                params![project_id, format, name, version, filename, sha256, size],
+            )
+            .map_err(|e| e.to_string())?;
+        self.pack_by_key(project_id, format, name, version, filename)?
+            .ok_or_else(|| "pack vanished".into())
+    }
+    pub fn pack_by_key(
+        &self,
+        project_id: i64,
+        format: &str,
+        name: &str,
+        version: &str,
+        filename: &str,
+    ) -> Result<Option<Pack>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,format,name,version,filename,blob_sha256,size FROM packs WHERE project_id=?1 AND format=?2 AND name=?3 AND version=?4 AND filename=?5").map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(
+                params![project_id, format, name, version, filename],
+                pack_from_row,
+            )
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn pack_by_filename(
+        &self,
+        project_id: i64,
+        filename: &str,
+    ) -> Result<Option<Pack>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,format,name,version,filename,blob_sha256,size FROM packs WHERE project_id=?1 AND filename=?2 ORDER BY id DESC LIMIT 1").map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![project_id, filename], pack_from_row)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn pack_by_blob(&self, project_id: i64, sha256: &str) -> Result<Option<Pack>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,format,name,version,filename,blob_sha256,size FROM packs WHERE project_id=?1 AND blob_sha256=?2 ORDER BY id DESC LIMIT 1").map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![project_id, sha256], pack_from_row)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn list_packs(
+        &self,
+        project_id: Option<i64>,
+        format: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<Vec<Pack>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,format,name,version,filename,blob_sha256,size FROM packs ORDER BY id DESC LIMIT 500").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], pack_from_row)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            let p = r.map_err(|e| e.to_string())?;
+            if project_id.map(|pid| pid == p.project_id).unwrap_or(true)
+                && format.map(|f| f == p.format).unwrap_or(true)
+                && name.map(|n| n == p.name).unwrap_or(true)
+            {
+                out.push(p);
+            }
         }
         Ok(out)
     }

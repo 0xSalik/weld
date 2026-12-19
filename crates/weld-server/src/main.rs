@@ -6,7 +6,7 @@ use axum::{
     extract::{Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::{any, get, post},
     Form, Router,
 };
 use serde::Deserialize;
@@ -2296,6 +2296,454 @@ async fn command_palette(
     .into_response()
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn blob_path(data_dir: &std::path::Path, project_id: i64, sha: &str) -> PathBuf {
+    data_dir
+        .join("site")
+        .join("projects")
+        .join(project_id.to_string())
+        .join("packages")
+        .join(sha)
+}
+
+fn store_pack(
+    s: &AppState,
+    project_id: i64,
+    format: &str,
+    name: &str,
+    version: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<weld_db::Pack, String> {
+    let sha = sha256_hex(bytes);
+    let path = blob_path(&s.data_dir, project_id, &sha);
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    }
+    let db = s.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_pack(
+        project_id,
+        format,
+        name,
+        version,
+        filename,
+        &sha,
+        bytes.len() as i64,
+    )
+}
+
+#[derive(Deserialize)]
+struct PackParam {
+    format: Option<String>,
+    name: Option<String>,
+    version: Option<String>,
+}
+
+async fn pack_put(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, filename)): Path<(String, String)>,
+    Query(qp): Query<PackParam>,
+    body: Bytes,
+) -> Response {
+    if current_user(&s, &headers).is_none() && basic_auth_user(&s, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let format = qp.format.clone().unwrap_or_else(|| "generic".into());
+    let pname = qp.name.clone().unwrap_or_else(|| filename.clone());
+    let version = qp.version.clone().unwrap_or_default();
+    match store_pack(&s, p.id, &format, &pname, &version, &filename, &body) {
+        Ok(pack) => axum::Json(serde_json::json!({
+            "filename": pack.filename,
+            "sha256": pack.blob_sha256,
+            "size": pack.size,
+            "download": format!("/projects/{}/~packages/{}", p.path, pack.filename)
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PackForm {
+    format: String,
+    name: String,
+    version: String,
+    filename: String,
+    content: String,
+}
+
+async fn pack_form(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<PackForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let format = if f.format.trim().is_empty() {
+        "generic".into()
+    } else {
+        f.format.trim().to_string()
+    };
+    match store_pack(
+        &s,
+        p.id,
+        &format,
+        f.name.trim(),
+        f.version.trim(),
+        f.filename.trim(),
+        f.content.as_bytes(),
+    ) {
+        Ok(_) => Redirect::to(&format!("/projects/{}/~packages", p.path)).into_response(),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn pack_download(
+    State(s): State<AppState>,
+    Path((name, filename)): Path<(String, String)>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let pack = {
+        let db = s.db.lock().unwrap();
+        db.pack_by_filename(p.id, &filename).ok().flatten()
+    };
+    let Some(pack) = pack else {
+        return (StatusCode::NOT_FOUND, "package not found").into_response();
+    };
+    let path = blob_path(&s.data_dir, p.id, &pack.blob_sha256);
+    match std::fs::read(&path) {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{}\"", pack.filename),
+                ),
+            ],
+            Bytes::from(bytes),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+fn pack_rows(s: &AppState, packs: &[weld_db::Pack]) -> String {
+    let projects: std::collections::HashMap<i64, String> = {
+        let db = s.db.lock().unwrap();
+        db.list_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.id, p.path))
+            .collect()
+    };
+    packs
+        .iter()
+        .map(|pk| {
+            let proj = projects.get(&pk.project_id).cloned().unwrap_or_default();
+            format!(
+                "<tr><td>{}/{}</td><td>{}</td><td>{}</td><td><a href='/projects/{}/~packages/{}'>{}</a></td><td>{}</td></tr>",
+                weld_web::esc(&proj),
+                weld_web::esc(&pk.name),
+                weld_web::esc(&pk.format),
+                weld_web::esc(&pk.version),
+                weld_web::esc(&proj),
+                weld_web::esc(&pk.filename),
+                weld_web::esc(&pk.filename),
+                pk.size
+            )
+        })
+        .collect()
+}
+
+async fn packs_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let packs = {
+        let db = s.db.lock().unwrap();
+        db.list_packs(Some(p.id), None, None).unwrap_or_default()
+    };
+    let rows = pack_rows(&s, &packs);
+    let body = format!(
+        "<div class='card'><h1>Packages — {}</h1>\
+<p>Upload with <code>curl -u user:pass -T file -X PUT '/projects/{}/~packages/file.tar.gz?format=generic&amp;name=pkg&amp;version=1.0'</code> or the form below.</p>\
+<form method='post' action='/projects/{}/~packages/form'>\
+<input name='format' placeholder='format (generic/docker/maven/npm/…)'> <input name='name' placeholder='name' required> \
+<input name='version' placeholder='version'> <input name='filename' placeholder='filename' required> \
+<textarea name='content' placeholder='content (text)' rows='3'></textarea> <button>Upload</button></form>\
+<table><thead><tr><th>Package</th><th>Format</th><th>Version</th><th>File</th><th>Bytes</th></tr></thead><tbody>{rows}</tbody></table></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Packages",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn packs_global(State(s): State<AppState>, headers: HeaderMap) -> Html<String> {
+    let user = current_user(&s, &headers);
+    let packs = {
+        let db = s.db.lock().unwrap();
+        db.list_packs(None, None, None).unwrap_or_default()
+    };
+    let rows = pack_rows(&s, &packs);
+    Html(weld_web::page(
+        "Packages",
+        user.as_ref().map(|u| u.name.as_str()),
+        &format!("<div class='card'><h1>Packages</h1><table><tbody>{rows}</tbody></table></div>"),
+    ))
+}
+
+async fn npm_index(State(s): State<AppState>, Path(name): Path<String>) -> Response {
+    let packs = {
+        let db = s.db.lock().unwrap();
+        db.list_packs(None, Some("npm"), Some(&name))
+            .unwrap_or_default()
+    };
+    let projects: std::collections::HashMap<i64, String> = {
+        let db = s.db.lock().unwrap();
+        db.list_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.id, p.path))
+            .collect()
+    };
+    let mut versions = serde_json::Map::new();
+    for pk in &packs {
+        let proj = projects.get(&pk.project_id).cloned().unwrap_or_default();
+        versions.insert(
+            pk.version.clone(),
+            serde_json::json!({
+                "name": pk.name,
+                "version": pk.version,
+                "tarball": format!("/projects/{}/~packages/{}", proj, pk.filename)
+            }),
+        );
+    }
+    axum::Json(serde_json::json!({"name": name, "versions": versions})).into_response()
+}
+
+async fn pypi_index(State(s): State<AppState>, Path(name): Path<String>) -> Html<String> {
+    let packs = {
+        let db = s.db.lock().unwrap();
+        db.list_packs(None, Some("pypi"), Some(&name))
+            .unwrap_or_default()
+    };
+    let projects: std::collections::HashMap<i64, String> = {
+        let db = s.db.lock().unwrap();
+        db.list_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.id, p.path))
+            .collect()
+    };
+    let mut links = String::new();
+    for pk in &packs {
+        let proj = projects.get(&pk.project_id).cloned().unwrap_or_default();
+        links.push_str(&format!(
+            "<a href='/projects/{}/~packages/{}'>{}-{} ({})</a><br>\n",
+            weld_web::esc(&proj),
+            weld_web::esc(&pk.filename),
+            weld_web::esc(&pk.name),
+            weld_web::esc(&pk.version),
+            pk.size
+        ));
+    }
+    Html(format!("<!doctype html><html><head><title>Links for {}</title></head><body><h1>Links for {}</h1>{}</body></html>", weld_web::esc(&name), weld_web::esc(&name), links))
+}
+
+async fn v2_root() -> impl IntoResponse {
+    axum::Json(serde_json::json!({}))
+}
+
+async fn v2_handler(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    Path(rest): Path<String>,
+    mut req: Request<Body>,
+) -> Response {
+    let path = rest.trim_matches('/').to_string();
+    if path.is_empty() {
+        return axum::Json(serde_json::json!({})).into_response();
+    }
+    // tags/list
+    if let Some(repo) = path.strip_suffix("/tags/list") {
+        let first = repo.split('/').next().unwrap_or("");
+        let p = match lookup_project(&s, first) {
+            Ok(p) => p,
+            Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+        };
+        let packs = {
+            let db = s.db.lock().unwrap();
+            db.list_packs(Some(p.id), Some("docker"), Some(repo))
+                .unwrap_or_default()
+        };
+        let tags: Vec<String> = packs
+            .iter()
+            .map(|pk| pk.version.clone())
+            .filter(|v| !v.is_empty())
+            .collect();
+        return axum::Json(serde_json::json!({"name": repo, "tags": tags})).into_response();
+    }
+    // blobs/uploads/<uuid>
+    if let Some(repo) = path
+        .split("/blobs/uploads/")
+        .next()
+        .filter(|_| path.contains("/blobs/uploads/"))
+    {
+        if current_user(&s, &headers).is_none() && basic_auth_user(&s, &headers).is_none() {
+            return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+        }
+        let first = repo.split('/').next().unwrap_or("");
+        let p = match lookup_project(&s, first) {
+            Ok(p) => p,
+            Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+        };
+        let body: Bytes = axum::body::to_bytes(std::mem::take(req.body_mut()), 512 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let sha = sha256_hex(&body);
+        let query = uri.query().unwrap_or("");
+        let digest = query
+            .split("digest=")
+            .nth(1)
+            .map(|v| v.trim_start_matches("sha256:").to_string());
+        if let Some(d) = &digest {
+            if *d != sha {
+                return (StatusCode::BAD_REQUEST, "digest mismatch").into_response();
+            }
+        }
+        return match store_pack(
+            &s,
+            p.id,
+            "docker",
+            repo,
+            "",
+            &format!("sha256:{sha}"),
+            &body,
+        ) {
+            Ok(_) => (
+                StatusCode::CREATED,
+                [(header::LOCATION, format!("/v2/{repo}/blobs/sha256:{sha}"))],
+            )
+                .into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        };
+    }
+    // blobs/<digest>
+    if let Some((repo, digest)) = path.split_once("/blobs/") {
+        let first = repo.split('/').next().unwrap_or("");
+        let p = match lookup_project(&s, first) {
+            Ok(p) => p,
+            Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+        };
+        let sha = digest.trim_start_matches("sha256:");
+        let pack = {
+            let db = s.db.lock().unwrap();
+            db.pack_by_blob(p.id, sha).ok().flatten()
+        };
+        let Some(pack) = pack else {
+            return (StatusCode::NOT_FOUND, "blob unknown").into_response();
+        };
+        return match std::fs::read(blob_path(&s.data_dir, p.id, &pack.blob_sha256)) {
+            Ok(bytes) => (
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                Bytes::from(bytes),
+            )
+                .into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    }
+    // manifests/<ref>
+    if let Some((repo, refr)) = path.split_once("/manifests/") {
+        let first = repo.split('/').next().unwrap_or("");
+        let p = match lookup_project(&s, first) {
+            Ok(p) => p,
+            Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+        };
+        if req.method() == axum::http::Method::PUT {
+            if current_user(&s, &headers).is_none() && basic_auth_user(&s, &headers).is_none() {
+                return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+            }
+            let body: Bytes =
+                axum::body::to_bytes(std::mem::take(req.body_mut()), 16 * 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+            return match store_pack(
+                &s,
+                p.id,
+                "docker",
+                repo,
+                refr,
+                &format!("manifest-{refr}.json"),
+                &body,
+            ) {
+                Ok(_) => (
+                    StatusCode::CREATED,
+                    [(header::LOCATION, format!("/v2/{repo}/manifests/{refr}"))],
+                )
+                    .into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+            };
+        }
+        let pack = {
+            let db = s.db.lock().unwrap();
+            db.pack_by_key(p.id, "docker", repo, refr, &format!("manifest-{refr}.json"))
+                .ok()
+                .flatten()
+        };
+        let Some(pack) = pack else {
+            return (StatusCode::NOT_FOUND, "manifest unknown").into_response();
+        };
+        return match std::fs::read(blob_path(&s.data_dir, p.id, &pack.blob_sha256)) {
+            Ok(bytes) => (
+                [(
+                    header::CONTENT_TYPE,
+                    "application/vnd.docker.distribution.manifest.v2+json",
+                )],
+                Bytes::from(bytes),
+            )
+                .into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    }
+    (StatusCode::NOT_FOUND, "unknown registry path").into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -2761,6 +3209,18 @@ fn router(state: AppState) -> Router {
         .route("/~code-search/symbols", get(code_search_symbols))
         .route("/projects/{name}/~stats", get(project_stats))
         .route("/~command-palette", get(command_palette))
+        .route("/~packages", get(packs_global))
+        .route("/~packages/npm/{name}", get(npm_index))
+        .route("/~packages/pypi/{name}", get(pypi_index))
+        .route("/projects/{name}/~packages", get(packs_list))
+        .route("/projects/{name}/~packages/form", post(pack_form))
+        .route(
+            "/projects/{name}/~packages/{filename}",
+            get(pack_download).put(pack_put),
+        )
+        .route("/v2", get(v2_root))
+        .route("/v2/", get(v2_root))
+        .route("/v2/{*rest}", any(v2_handler))
         .fallback(git_fallback)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
