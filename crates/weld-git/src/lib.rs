@@ -169,6 +169,25 @@ pub fn commit_file(
     author_name: &str,
     author_email: &str,
 ) -> Result<(), String> {
+    commit_file_bytes(
+        bare,
+        path,
+        content.as_bytes(),
+        message,
+        author_name,
+        author_email,
+    )
+}
+
+/// Binary-safe variant of `commit_file` (web uploads).
+pub fn commit_file_bytes(
+    bare: &Path,
+    path: &str,
+    content: &[u8],
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+) -> Result<(), String> {
     if path.is_empty() || path.contains("..") || path.starts_with('/') {
         return Err("invalid file path".into());
     }

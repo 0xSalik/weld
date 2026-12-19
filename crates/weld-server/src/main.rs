@@ -376,11 +376,14 @@ async fn project_files(
     let body = format!(
         "<div class='card'><h1>Files — {}</h1><p><a href='/projects/{}'>Overview</a> · <a href='/projects/{}/~compare'>Compare revisions</a></p>\
 <p>Clone URL: <code>{}</code> (append to the server origin; push needs login or Basic auth)</p>\
+<form method='post' action='/projects/{}/~upload' enctype='multipart/form-data'>\
+<input name='path' placeholder='destination path (optional)'> <input type='file' name='file' required> <button>Upload file</button></form>\
 <table><thead><tr><th>Name</th><th>Object</th></tr></thead><tbody>{rows}</tbody></table></div>",
         weld_web::esc(&p.path),
         weld_web::esc(&p.path),
         weld_web::esc(&p.path),
-        weld_web::esc(&format!("/projects/{}.git", p.path))
+        weld_web::esc(&format!("/projects/{}.git", p.path)),
+        weld_web::esc(&p.path)
     );
     Html(weld_web::page(
         &format!("{} ~files", p.path),
@@ -4748,6 +4751,51 @@ async fn compare_page(
     .into_response()
 }
 
+async fn upload_file(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    mut multipart: axum::extract::Multipart,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let mut path_field: Option<String> = None;
+    let mut file_name: Option<String> = None;
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(field) = multipart.next_field().await.unwrap_or(None) {
+        match field.name() {
+            Some("path") => {
+                path_field = field.text().await.ok();
+            }
+            Some("file") => {
+                file_name = field.file_name().map(|f| f.to_string());
+                bytes = field.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+            }
+            _ => {}
+        }
+    }
+    let target_path = path_field
+        .filter(|v| !v.trim().is_empty())
+        .or(file_name)
+        .unwrap_or_default();
+    let target_path = target_path.trim().trim_start_matches('/');
+    if target_path.is_empty() {
+        return err_page(&s, &headers, "no file uploaded").into_response();
+    }
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let msg = format!("upload {target_path} via web");
+    match weld_git::commit_file_bytes(&bare, target_path, &bytes, &msg, &user.name, &user.email) {
+        Ok(()) => Redirect::to(&format!("/projects/{}/~files", p.path)).into_response(),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -5336,6 +5384,7 @@ fn router(state: AppState) -> Router {
             get(wiki_page).post(wiki_save),
         )
         .route("/projects/{name}/~compare", get(compare_page))
+        .route("/projects/{name}/~upload", post(upload_file))
         .route("/~code-search/text", get(code_search_text))
         .route("/~code-search/files", get(code_search_files))
         .route("/~code-search/symbols", get(code_search_symbols))
