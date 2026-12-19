@@ -8008,6 +8008,597 @@ mod imap_tests {
     }
 }
 
+// ---- RubyGems (Marshal encoder + registry endpoints) ----
+
+#[derive(Clone)]
+enum MVal {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Sym(String),
+    Arr(Vec<MVal>),
+    Hash(Vec<(MVal, MVal)>),
+    UserDef(String, Vec<u8>),
+    UserTag(String, Box<MVal>),
+    Obj(String, Vec<(String, MVal)>),
+}
+
+struct MarshalWriter {
+    out: Vec<u8>,
+    symbols: Vec<String>,
+}
+
+impl MarshalWriter {
+    fn new() -> Self {
+        MarshalWriter {
+            out: vec![4, 8],
+            symbols: Vec::new(),
+        }
+    }
+    fn enc_long(&mut self, v: i64) {
+        if v == 0 {
+            self.out.push(0);
+        } else if (1..=122).contains(&v) {
+            self.out.push((v + 5) as u8);
+        } else if (-123..0).contains(&v) {
+            self.out.push((v - 5) as u8);
+        } else if v > 0 {
+            let bytes = v.to_le_bytes();
+            let n = if v < 256 {
+                1
+            } else if v < 65536 {
+                2
+            } else if v < 16_777_216 {
+                3
+            } else {
+                4
+            };
+            self.out.push(n as u8);
+            self.out.extend_from_slice(&bytes[..n]);
+        } else {
+            // negative beyond -123: count byte = -(bytes needed)
+            let mut n = 1usize;
+            while n < 8 && v < -(1i64 << (8 * n - 1)) {
+                n += 1;
+            }
+            self.out.push((256 - n) as u8);
+            self.out.extend_from_slice(&v.to_le_bytes()[..n]);
+        }
+    }
+    fn write_symbol(&mut self, name: &str) {
+        if let Some(idx) = self.symbols.iter().position(|s| s == name) {
+            self.out.push(b';');
+            self.enc_long(idx as i64);
+        } else {
+            self.out.push(b':');
+            self.enc_long(name.len() as i64);
+            self.out.extend_from_slice(name.as_bytes());
+            self.symbols.push(name.to_string());
+        }
+    }
+    fn write_val(&mut self, v: &MVal) {
+        match v {
+            MVal::Nil => self.out.push(b'0'),
+            MVal::Bool(true) => self.out.push(b'T'),
+            MVal::Bool(false) => self.out.push(b'F'),
+            MVal::Int(i) => {
+                self.out.push(b'i');
+                self.enc_long(*i);
+            }
+            MVal::Str(s) => {
+                self.out.push(b'I');
+                self.out.push(b'"');
+                self.enc_long(s.len() as i64);
+                self.out.extend_from_slice(s.as_bytes());
+                self.enc_long(1);
+                self.write_symbol("E");
+                self.out.push(b'T');
+            }
+            MVal::Sym(s) => self.write_symbol(s),
+            MVal::Arr(items) => {
+                self.out.push(b'[');
+                self.enc_long(items.len() as i64);
+                for it in items {
+                    self.write_val(it);
+                }
+            }
+            MVal::Hash(pairs) => {
+                self.out.push(b'{');
+                self.enc_long(pairs.len() as i64);
+                for (k, val) in pairs {
+                    self.write_val(k);
+                    self.write_val(val);
+                }
+            }
+            MVal::UserDef(class, payload) => {
+                self.out.push(b'u');
+                self.write_symbol(class);
+                self.enc_long(payload.len() as i64);
+                self.out.extend_from_slice(payload);
+            }
+            MVal::UserTag(class, inner) => {
+                self.out.push(b'U');
+                self.write_symbol(class);
+                self.write_val(inner);
+            }
+            MVal::Obj(class, ivars) => {
+                self.out.push(b'o');
+                self.write_symbol(class);
+                self.enc_long(ivars.len() as i64);
+                for (name, val) in ivars {
+                    self.write_symbol(name);
+                    self.write_val(val);
+                }
+            }
+        }
+    }
+}
+
+fn marshal_dump(v: &MVal) -> Vec<u8> {
+    let mut w = MarshalWriter::new();
+    w.write_val(v);
+    w.out
+}
+
+fn gem_version_val(version: &str) -> MVal {
+    MVal::UserTag(
+        "Gem::Version".to_string(),
+        Box::new(MVal::Arr(vec![MVal::Str(version.to_string())])),
+    )
+}
+
+fn gem_requirement_val(reqs: &[(String, String)]) -> MVal {
+    let pairs: Vec<MVal> = reqs
+        .iter()
+        .map(|(op, ver)| MVal::Arr(vec![MVal::Str(op.clone()), gem_version_val(ver)]))
+        .collect();
+    MVal::UserTag(
+        "Gem::Requirement".to_string(),
+        Box::new(MVal::Arr(vec![MVal::Arr(pairs)])),
+    )
+}
+
+fn parse_requirement(s: &str) -> Vec<(String, String)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return vec![(">=".to_string(), "0".to_string())];
+    }
+    s.split(',')
+        .map(|part| {
+            let part = part.trim();
+            for op in ["~>", ">=", "<=", "!=", "==", ">", "<", "="] {
+                if let Some(rest) = part.strip_prefix(op) {
+                    let v = rest.trim();
+                    return (
+                        if op == "=" {
+                            "=".to_string()
+                        } else {
+                            op.to_string()
+                        },
+                        v.to_string(),
+                    );
+                }
+            }
+            ("=".to_string(), part.to_string())
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Default)]
+struct GemMeta {
+    name: String,
+    version: String,
+    platform: String,
+    summary: String,
+    description: String,
+    authors: Vec<String>,
+    email: String,
+    homepage: String,
+    licenses: Vec<String>,
+    dependencies: Vec<(String, Vec<(String, String)>)>,
+    files: Vec<String>,
+    required_ruby_version: String,
+}
+
+fn yaml_str(v: &serde_yaml::Value) -> String {
+    match v {
+        serde_yaml::Value::String(s) => s.clone(),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn yaml_get<'a>(v: &'a serde_yaml::Value, key: &str) -> Option<&'a serde_yaml::Value> {
+    match v {
+        serde_yaml::Value::Mapping(m) => m.get(serde_yaml::Value::String(key.to_string())),
+        serde_yaml::Value::Tagged(t) => yaml_get(&t.value, key),
+        _ => None,
+    }
+}
+
+fn untag(v: &serde_yaml::Value) -> &serde_yaml::Value {
+    match v {
+        serde_yaml::Value::Tagged(t) => untag(&t.value),
+        other => other,
+    }
+}
+
+fn parse_gem_metadata(yaml_text: &str) -> GemMeta {
+    let mut meta = GemMeta {
+        platform: "ruby".to_string(),
+        ..Default::default()
+    };
+    let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(yaml_text) else {
+        return meta;
+    };
+    let get = |k: &str| yaml_get(&root, k).map(yaml_str).unwrap_or_default();
+    meta.name = get("name");
+    // `version:` is a tagged Gem::Version object in real gemspec YAML.
+    meta.version = yaml_get(&root, "version")
+        .and_then(|v| yaml_get(v, "version"))
+        .map(yaml_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| get("version"));
+    meta.summary = get("summary");
+    meta.description = get("description");
+    meta.email = get("email");
+    meta.homepage = get("homepage");
+    if let Some(arr) = yaml_get(&root, "authors").and_then(|v| untag(v).as_sequence()) {
+        meta.authors = arr.iter().map(yaml_str).filter(|s| !s.is_empty()).collect();
+    }
+    if let Some(arr) = yaml_get(&root, "licenses").and_then(|v| untag(v).as_sequence()) {
+        meta.licenses = arr.iter().map(yaml_str).filter(|s| !s.is_empty()).collect();
+    }
+    if let Some(arr) = yaml_get(&root, "files").and_then(|v| untag(v).as_sequence()) {
+        meta.files = arr.iter().map(yaml_str).filter(|s| !s.is_empty()).collect();
+    }
+    let platform = get("platform");
+    if !platform.is_empty() {
+        meta.platform = platform;
+    }
+    meta.required_ruby_version = get("required_ruby_version");
+    if let Some(deps) = yaml_get(&root, "dependencies").and_then(|v| untag(v).as_sequence()) {
+        for dep in deps {
+            let dep = untag(dep);
+            let dname = yaml_get(dep, "name").map(yaml_str).unwrap_or_default();
+            if dname.is_empty() {
+                continue;
+            }
+            let mut reqs: Vec<(String, String)> = Vec::new();
+            if let Some(req_root) = yaml_get(dep, "requirement") {
+                if let Some(reqs_val) =
+                    yaml_get(untag(req_root), "requirements").and_then(|v| untag(v).as_sequence())
+                {
+                    for pair in reqs_val {
+                        if let Some(pair) = untag(pair).as_sequence() {
+                            if pair.len() >= 2 {
+                                let op = yaml_str(untag(&pair[0]));
+                                let ver_obj = untag(&pair[1]);
+                                let ver = yaml_get(ver_obj, "version")
+                                    .map(yaml_str)
+                                    .unwrap_or_default();
+                                if !ver.is_empty() {
+                                    reqs.push((op, ver));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if reqs.is_empty() {
+                reqs.push((">=".to_string(), "0".to_string()));
+            }
+            meta.dependencies.push((dname, reqs));
+        }
+    }
+    meta
+}
+
+/// Read one entry from a tar archive bytes (ustar): returns (name, bytes) list.
+fn tar_entries(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 512 <= data.len() {
+        let header = &data[pos..pos + 512];
+        if header.iter().all(|b| *b == 0) {
+            break;
+        }
+        let name = String::from_utf8_lossy(&header[0..100])
+            .trim_end_matches('\0')
+            .to_string();
+        let size_str = String::from_utf8_lossy(&header[124..136]);
+        let size = usize::from_str_radix(size_str.trim().trim_matches('\0'), 8).unwrap_or(0);
+        let data_start = pos + 512;
+        if data_start + size > data.len() {
+            break;
+        }
+        out.push((name, data[data_start..data_start + size].to_vec()));
+        pos = data_start + size.div_ceil(512) * 512;
+    }
+    out
+}
+
+fn gem_metadata_of(gem_bytes: &[u8]) -> Option<GemMeta> {
+    use std::io::Read as _;
+    for (name, bytes) in tar_entries(gem_bytes) {
+        if name.trim_start_matches("./") == "metadata.gz" {
+            let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+            let mut text = String::new();
+            if decoder.read_to_string(&mut text).is_ok() {
+                return Some(parse_gem_metadata(&text));
+            }
+        }
+    }
+    None
+}
+
+fn gem_full_name(meta: &GemMeta) -> String {
+    if meta.platform.is_empty() || meta.platform == "ruby" {
+        format!("{}-{}", meta.name, meta.version)
+    } else {
+        format!("{}-{}-{}", meta.name, meta.version, meta.platform)
+    }
+}
+
+fn gem_spec_mval(meta: &GemMeta) -> MVal {
+    let deps: Vec<MVal> = meta
+        .dependencies
+        .iter()
+        .map(|(dname, reqs)| {
+            let req = gem_requirement_val(reqs);
+            MVal::Obj(
+                "Gem::Dependency".to_string(),
+                vec![
+                    ("@name".to_string(), MVal::Str(dname.clone())),
+                    ("@requirement".to_string(), req.clone()),
+                    ("@type".to_string(), MVal::Sym("runtime".to_string())),
+                    ("@prerelease".to_string(), MVal::Bool(false)),
+                    ("@version_requirements".to_string(), req),
+                ],
+            )
+        })
+        .collect();
+    let ruby_req = if meta.required_ruby_version.is_empty() {
+        gem_requirement_val(&[(">=".to_string(), "0".to_string())])
+    } else {
+        gem_requirement_val(&parse_requirement(&meta.required_ruby_version))
+    };
+    let fields = vec![
+        MVal::Str("3.3.0".to_string()),
+        MVal::Int(4),
+        MVal::Str(meta.name.clone()),
+        gem_version_val(&meta.version),
+        MVal::Str("2026-01-01".to_string()),
+        MVal::Str(meta.summary.clone()),
+        ruby_req.clone(),
+        gem_requirement_val(&[(">=".to_string(), "0".to_string())]),
+        MVal::Nil,
+        MVal::Arr(deps),
+        MVal::Str(String::new()),
+        MVal::Str(meta.email.clone()),
+        MVal::Arr(meta.authors.iter().map(|a| MVal::Str(a.clone())).collect()),
+        MVal::Str(meta.description.clone()),
+        MVal::Str(meta.homepage.clone()),
+        MVal::Bool(true),
+        MVal::Str("ruby".to_string()),
+        MVal::Arr(meta.licenses.iter().map(|l| MVal::Str(l.clone())).collect()),
+        MVal::Hash(vec![]),
+    ];
+    MVal::UserDef(
+        "Gem::Specification".to_string(),
+        marshal_dump(&MVal::Arr(fields)),
+    )
+}
+
+fn zlib_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = enc.write_all(data);
+    enc.finish().unwrap_or_default()
+}
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = enc.write_all(data);
+    enc.finish().unwrap_or_default()
+}
+
+fn gem_auth(s: &AppState, headers: &HeaderMap) -> Option<weld_db::User> {
+    if let Some(u) = basic_auth_user(s, headers) {
+        return Some(u);
+    }
+    // Raw api-key style Authorization: <access-token> or user:password.
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let db = s.db.lock().ok()?;
+    let by_token = db
+        .user_by_access_token(&sha256_hex(raw.trim().as_bytes()))
+        .ok()?;
+    by_token.filter(|u| !u.disabled)
+}
+
+async fn gem_push(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    mut multipart: axum::extract::Multipart,
+) -> Response {
+    if gem_auth(&s, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let mut gem_bytes: Vec<u8> = Vec::new();
+    while let Some(field) = multipart.next_field().await.unwrap_or(None) {
+        if field.name() == Some("gem") {
+            gem_bytes = field.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+        }
+    }
+    if gem_bytes.is_empty() {
+        return (StatusCode::BAD_REQUEST, "no gem file uploaded").into_response();
+    }
+    let Some(meta) = gem_metadata_of(&gem_bytes) else {
+        return (StatusCode::BAD_REQUEST, "could not parse gem metadata").into_response();
+    };
+    if meta.name.is_empty() || meta.version.is_empty() {
+        return (StatusCode::BAD_REQUEST, "gem metadata missing name/version").into_response();
+    }
+    let filename = format!("{}.gem", gem_full_name(&meta));
+    match store_pack(
+        &s,
+        p.id,
+        "gem",
+        &meta.name.to_ascii_lowercase(),
+        &meta.version,
+        &filename,
+        &gem_bytes,
+    ) {
+        Ok(_) => axum::Json(
+            serde_json::json!({"message": format!("Successfully registered gem: {}", filename)}),
+        )
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+fn gem_metas_for(s: &AppState, project_id: i64) -> Vec<(GemMeta, weld_db::Pack)> {
+    let packs = {
+        let db = s.db.lock().unwrap();
+        db.list_packs(Some(project_id), Some("gem"), None)
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for pk in packs {
+        if pk.filename.ends_with(".gem") {
+            if let Ok(bytes) = std::fs::read(blob_path(&s.data_dir, project_id, &pk.blob_sha256)) {
+                if let Some(meta) = gem_metadata_of(&bytes) {
+                    out.push((meta, pk));
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn gem_specs(State(s): State<AppState>, Path(name): Path<String>) -> Response {
+    gem_specs_impl(s, name, false).await
+}
+
+async fn gem_specs_latest(State(s): State<AppState>, Path(name): Path<String>) -> Response {
+    gem_specs_impl(s, name, true).await
+}
+
+async fn gem_specs_impl(s: AppState, name: String, latest_only: bool) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let mut metas: Vec<GemMeta> = gem_metas_for(&s, p.id)
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect();
+    if latest_only {
+        let mut by_name: std::collections::HashMap<String, GemMeta> =
+            std::collections::HashMap::new();
+        for m in metas.drain(..) {
+            let key = m.name.to_ascii_lowercase();
+            let replace = match by_name.get(&key) {
+                None => true,
+                Some(existing) => {
+                    m.version > existing.version
+                        && !m.version.contains(|c: char| c.is_ascii_alphabetic())
+                }
+            };
+            if replace {
+                by_name.insert(key, m);
+            }
+        }
+        metas = by_name.into_values().collect();
+    }
+    let entries: Vec<MVal> = metas
+        .iter()
+        .map(|m| {
+            MVal::Arr(vec![
+                MVal::Str(m.name.clone()),
+                gem_version_val(&m.version),
+                MVal::Str(m.platform.clone()),
+            ])
+        })
+        .collect();
+    let body = gzip_bytes(&marshal_dump(&MVal::Arr(entries)));
+    (
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        Bytes::from(body),
+    )
+        .into_response()
+}
+
+async fn gem_quick_index(State(s): State<AppState>, Path(name): Path<String>) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let names: Vec<MVal> = gem_metas_for(&s, p.id)
+        .iter()
+        .map(|(m, _)| MVal::Str(gem_full_name(m)))
+        .collect();
+    let body = zlib_bytes(&marshal_dump(&MVal::Arr(names)));
+    (
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        Bytes::from(body),
+    )
+        .into_response()
+}
+
+async fn gem_quick_spec(
+    State(s): State<AppState>,
+    Path((name, full)): Path<(String, String)>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    for (meta, _pk) in gem_metas_for(&s, p.id) {
+        if gem_full_name(&meta) == full.trim_end_matches(".gemspec.rz") {
+            let body = zlib_bytes(&marshal_dump(&gem_spec_mval(&meta)));
+            return (
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                Bytes::from(body),
+            )
+                .into_response();
+        }
+    }
+    (StatusCode::NOT_FOUND, "gemspec not found").into_response()
+}
+
+async fn gem_download(
+    State(s): State<AppState>,
+    Path((name, file)): Path<(String, String)>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let pack = {
+        let db = s.db.lock().unwrap();
+        db.pack_by_filename(p.id, &file).ok().flatten()
+    };
+    let Some(pack) = pack else {
+        return (StatusCode::NOT_FOUND, "gem not found").into_response();
+    };
+    match std::fs::read(blob_path(&s.data_dir, p.id, &pack.blob_sha256)) {
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            Bytes::from(bytes),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -8732,6 +9323,19 @@ fn router(state: AppState) -> Router {
             get(cargo_download),
         )
         .route("/cargo/{name}/api/v1/crates/new", put(cargo_publish))
+        .route("/gems/{name}/api/v1/gems", post(gem_push))
+        .route("/gems/{name}/specs.4.8.gz", get(gem_specs))
+        .route("/gems/{name}/latest_specs.4.8.gz", get(gem_specs_latest))
+        .route("/gems/{name}/prerelease_specs.4.8.gz", get(gem_specs))
+        .route(
+            "/gems/{name}/quick/Marshal.4.8/index.rz",
+            get(gem_quick_index),
+        )
+        .route(
+            "/gems/{name}/quick/Marshal.4.8/{*full}",
+            get(gem_quick_spec),
+        )
+        .route("/gems/{name}/gems/{file}", get(gem_download))
         .route("/~code-search/text", get(code_search_text))
         .route("/~code-search/files", get(code_search_files))
         .route("/~code-search/symbols", get(code_search_symbols))
