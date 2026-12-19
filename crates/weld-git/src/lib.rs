@@ -439,6 +439,59 @@ pub fn diff_range(repo: &Path, a: &str, b: &str) -> Result<String, String> {
     run(repo, &["diff", "--stat", "-p", a, b])
 }
 
+#[derive(Debug, Clone)]
+pub struct LastCommit {
+    pub path: String,
+    pub author: String,
+    pub subject: String,
+    pub date: String,
+    pub oid: String,
+}
+
+/// Last commit touching each path at `rev`, newest first:
+/// (path, author, subject, short date, oid). Computed with a single
+/// `git log --name-only` walk; callers cache by HEAD oid.
+pub fn last_commit_per_path(repo: &Path, rev: &str) -> Result<Vec<LastCommit>, String> {
+    let raw = run(
+        repo,
+        &[
+            "log",
+            "--date=short",
+            "--format=%x1e%an%x1f%ad%x1f%s%x1f%H",
+            "--name-only",
+            rev,
+        ],
+    )?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for record in raw.split('\u{1e}') {
+        let record = record.trim_start_matches('\n');
+        if record.is_empty() {
+            continue;
+        }
+        let mut lines = record.lines();
+        let Some(meta) = lines.next() else { continue };
+        let fields: Vec<&str> = meta.split('\u{1f}').collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let (author, date, subject, oid) = (fields[0], fields[1], fields[2], fields[3]);
+        for path in lines {
+            let path = path.trim();
+            if !path.is_empty() && seen.insert(path.to_string()) {
+                out.push(LastCommit {
+                    path: path.to_string(),
+                    author: author.to_string(),
+                    subject: subject.to_string(),
+                    date: date.to_string(),
+                    oid: oid.chars().take(12).collect(),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// File contents at `rev:path`.
 pub fn show_file(repo: &Path, rev: &str, path: &str) -> Result<String, String> {
     run(repo, &["show", &format!("{rev}:{path}")])

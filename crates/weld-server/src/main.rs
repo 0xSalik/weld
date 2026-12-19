@@ -78,8 +78,19 @@ fn current_user(state: &AppState, headers: &HeaderMap) -> Option<weld_db::User> 
 }
 
 fn totp_from_secret(secret_b32: &str) -> Option<totp_rs::TOTP> {
-    let bytes = totp_rs::Secret::Encoded(secret_b32.to_string()).to_bytes().ok()?;
-    totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, bytes, None, String::new()).ok()
+    let bytes = totp_rs::Secret::Encoded(secret_b32.to_string())
+        .to_bytes()
+        .ok()?;
+    totp_rs::TOTP::new(
+        totp_rs::Algorithm::SHA1,
+        6,
+        1,
+        30,
+        bytes,
+        None,
+        String::new(),
+    )
+    .ok()
 }
 
 fn totp_verify(secret_b32: &str, code: &str) -> bool {
@@ -396,15 +407,56 @@ async fn project_files(
     };
     let bare = weld_git::bare_path(&s.data_dir, p.id);
     let entries = weld_git::ls_tree(&bare, "HEAD", "").unwrap_or_default();
+    // Last-commit-per-entry via DB cache keyed by HEAD oid.
+    let head_oid = weld_git::head_oid(&bare);
+    let last_commits: Vec<(String, String, String, String)> = if head_oid.is_empty() {
+        Vec::new()
+    } else {
+        let cached = {
+            let db = s.db.lock().unwrap();
+            db.last_commit_cache_get(p.id, &head_oid)
+                .unwrap_or_default()
+        };
+        if !cached.is_empty() || entries.is_empty() {
+            cached
+        } else {
+            let computed = weld_git::last_commit_per_path(&bare, "HEAD")
+                .unwrap_or_default()
+                .into_iter()
+                .map(|lc| (lc.path, lc.author, lc.subject, lc.date))
+                .collect::<Vec<_>>();
+            let _ =
+                s.db.lock()
+                    .unwrap()
+                    .last_commit_cache_put(p.id, &head_oid, &computed);
+            computed
+        }
+    };
+    let find_last = |e: &weld_git::TreeEntry| -> Option<&(String, String, String, String)> {
+        if e.kind == "tree" {
+            let prefix = format!("{}/", e.name);
+            last_commits
+                .iter()
+                .find(|(path, _, _, _)| path.starts_with(&prefix))
+        } else {
+            last_commits.iter().find(|(path, _, _, _)| path == &e.name)
+        }
+    };
     let mut rows = String::new();
     for e in &entries {
+        let (author, message, date) = match find_last(e) {
+            Some((_, a, m, d)) => (a.clone(), m.clone(), d.clone()),
+            None => (String::new(), String::new(), String::new()),
+        };
         rows.push_str(&format!(
-            "<tr><td>{} <a href='/projects/{}/~files/{}'>{}</a></td><td class='muted'>{}</td></tr>",
+            "<tr><td>{} <a href='/projects/{}/~files/{}'>{}</a></td><td>{}</td><td>{}</td><td class='muted'>{}</td></tr>",
             weld_web::esc(&e.kind),
             weld_web::esc(&p.path),
             weld_web::esc(&e.name),
             weld_web::esc(&e.name),
-            weld_web::esc(&e.oid[..e.oid.len().min(8)])
+            weld_web::esc(&author),
+            weld_web::esc(&message),
+            weld_web::esc(&date)
         ));
     }
     if rows.is_empty() {
@@ -415,7 +467,7 @@ async fn project_files(
 <p>Clone URL: <code>{}</code> (append to the server origin; push needs login or Basic auth)</p>\
 <form method='post' action='/projects/{}/~upload' enctype='multipart/form-data'>\
 <input name='path' placeholder='destination path (optional)'> <input type='file' name='file' required> <button>Upload file</button></form>\
-<table><thead><tr><th>Name</th><th>Object</th></tr></thead><tbody>{rows}</tbody></table></div>",
+<table><thead><tr><th>Name</th><th>Last commit author</th><th>Message</th><th>Date</th></tr></thead><tbody>{rows}</tbody></table></div>",
         weld_web::esc(&p.path),
         weld_web::esc(&p.path),
         weld_web::esc(&p.path),
@@ -5755,10 +5807,8 @@ async fn login_2fa(
     let token = weld_auth::new_token();
     let _ = s.db.lock().unwrap().create_session(&token, user.id);
     let mut resp = StatusCode::SEE_OTHER.into_response();
-    resp.headers_mut().insert(
-        header::LOCATION,
-        axum::http::HeaderValue::from_static("/"),
-    );
+    resp.headers_mut()
+        .insert(header::LOCATION, axum::http::HeaderValue::from_static("/"));
     resp.headers_mut().append(
         header::SET_COOKIE,
         axum::http::HeaderValue::from_str(&format!(
@@ -5970,7 +6020,9 @@ fn smtp_cmd(
     s: &str,
 ) -> Result<String, String> {
     use std::io::Write as _;
-    stream.write_all(format!("{s}\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(format!("{s}\r\n").as_bytes())
+        .map_err(|e| e.to_string())?;
     smtp_read_line(reader)
 }
 
@@ -5989,8 +6041,7 @@ fn smtp_send(to: &str, subject: &str, body_text: &str) -> Result<(), String> {
     let mut stream =
         std::net::TcpStream::connect((host.as_str(), port)).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-    let mut reader =
-        std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut reader = std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let _ = smtp_read_line(&mut reader)?;
     smtp_cmd(&mut stream, &mut reader, "EHLO weld")?;
     let user = std::env::var("WELD_SMTP_USER").unwrap_or_default();
@@ -6005,7 +6056,9 @@ fn smtp_send(to: &str, subject: &str, body_text: &str) -> Result<(), String> {
     smtp_cmd(&mut stream, &mut reader, "DATA")?;
     let msg = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{body_text}\r\n.\r\n");
     use std::io::Write as _;
-    stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(msg.as_bytes())
+        .map_err(|e| e.to_string())?;
     let _ = smtp_read_line(&mut reader)?;
     let _ = smtp_cmd(&mut stream, &mut reader, "QUIT");
     Ok(())
