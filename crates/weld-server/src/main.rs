@@ -3232,50 +3232,131 @@ async fn v2_handler(
             .collect();
         return axum::Json(serde_json::json!({"name": repo, "tags": tags})).into_response();
     }
-    // blobs/uploads/<uuid>
-    if let Some(repo) = path
-        .split("/blobs/uploads/")
-        .next()
-        .filter(|_| path.contains("/blobs/uploads/"))
-    {
+    // blobs/uploads[/<uuid>] — monolithic PUT and chunked POST/PATCH/PUT.
+    if path.contains("/blobs/uploads") {
         if current_user(&s, &headers).is_none() && basic_auth_user(&s, &headers).is_none() {
             return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
         }
+        let (repo, uuid) = match path.split_once("/blobs/uploads") {
+            Some((r, rest)) => (r.to_string(), rest.trim_start_matches('/').to_string()),
+            None => unreachable!(),
+        };
         let first = repo.split('/').next().unwrap_or("");
         let p = match lookup_project(&s, first) {
             Ok(p) => p,
             Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
         };
+        let uploads_dir = s.data_dir.join("oci-uploads");
+        let _ = std::fs::create_dir_all(&uploads_dir);
+        let method = req.method().clone();
+        if method == axum::http::Method::POST {
+            let id = weld_auth::new_token();
+            let _ = std::fs::write(uploads_dir.join(format!("{id}.part")), b"");
+            return (
+                StatusCode::ACCEPTED,
+                [
+                    (header::LOCATION, format!("/v2/{repo}/blobs/uploads/{id}")),
+                    (
+                        axum::http::HeaderName::from_static("docker-upload-uuid"),
+                        id,
+                    ),
+                    (header::RANGE, "0-0".to_string()),
+                ],
+            )
+                .into_response();
+        }
         let body: Bytes = axum::body::to_bytes(std::mem::take(req.body_mut()), 512 * 1024 * 1024)
             .await
             .unwrap_or_default();
-        let sha = sha256_hex(&body);
-        let query = uri.query().unwrap_or("");
-        let digest = query
-            .split("digest=")
-            .nth(1)
-            .map(|v| v.trim_start_matches("sha256:").to_string());
-        if let Some(d) = &digest {
-            if *d != sha {
-                return (StatusCode::BAD_REQUEST, "digest mismatch").into_response();
+        if method == axum::http::Method::PATCH {
+            if uuid.is_empty() {
+                return (StatusCode::BAD_REQUEST, "missing upload uuid").into_response();
             }
-        }
-        return match store_pack(
-            &s,
-            p.id,
-            "docker",
-            repo,
-            "",
-            &format!("sha256:{sha}"),
-            &body,
-        ) {
-            Ok(_) => (
-                StatusCode::CREATED,
-                [(header::LOCATION, format!("/v2/{repo}/blobs/sha256:{sha}"))],
+            let part = uploads_dir.join(format!("{uuid}.part"));
+            let current_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            // Validate Content-Range start when provided.
+            if let Some(range) = headers
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Some(start) = range
+                    .split('-')
+                    .next()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                {
+                    if start != current_len {
+                        return (
+                            StatusCode::RANGE_NOT_SATISFIABLE,
+                            format!("range start {start} != current size {current_len}"),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            use std::io::Write as _;
+            let append_result = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part)
+                .and_then(|mut f| f.write_all(&body));
+            if let Err(e) = append_result {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+            let new_len = current_len + body.len() as u64;
+            return (
+                StatusCode::ACCEPTED,
+                [
+                    (header::LOCATION, format!("/v2/{repo}/blobs/uploads/{uuid}")),
+                    (
+                        axum::http::HeaderName::from_static("docker-upload-uuid"),
+                        uuid.clone(),
+                    ),
+                    (header::RANGE, format!("0-{}", new_len.saturating_sub(1))),
+                ],
             )
-                .into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-        };
+                .into_response();
+        }
+        if method == axum::http::Method::PUT {
+            // Assemble: prior chunks (if any) + this final chunk.
+            let mut full: Vec<u8> = Vec::new();
+            let part = uploads_dir.join(format!("{uuid}.part"));
+            if !uuid.is_empty() {
+                if let Ok(existing) = std::fs::read(&part) {
+                    full.extend(existing);
+                }
+            }
+            full.extend_from_slice(&body);
+            let sha = sha256_hex(&full);
+            let query = uri.query().unwrap_or("");
+            let digest = query
+                .split("digest=")
+                .nth(1)
+                .map(|v| v.trim_start_matches("sha256:").to_string());
+            if let Some(d) = &digest {
+                if *d != sha {
+                    let _ = std::fs::remove_file(&part);
+                    return (StatusCode::BAD_REQUEST, "digest mismatch").into_response();
+                }
+            }
+            let _ = std::fs::remove_file(&part);
+            return match store_pack(
+                &s,
+                p.id,
+                "docker",
+                &repo,
+                "",
+                &format!("sha256:{sha}"),
+                &full,
+            ) {
+                Ok(_) => (
+                    StatusCode::CREATED,
+                    [(header::LOCATION, format!("/v2/{repo}/blobs/sha256:{sha}"))],
+                )
+                    .into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+            };
+        }
+        return (StatusCode::METHOD_NOT_ALLOWED, "unsupported upload method").into_response();
     }
     // blobs/<digest>
     if let Some((repo, digest)) = path.split_once("/blobs/") {
