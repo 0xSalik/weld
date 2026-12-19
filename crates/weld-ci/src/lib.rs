@@ -249,8 +249,21 @@ fn cron_field_matches(field: &str, value: i64, min: i64, max: i64) -> Result<boo
 }
 
 /// Cron match for 5-field expressions (or 6-field Quartz with leading seconds, ignored).
-pub fn cron_matches(expr: &str, dt: chrono::NaiveDateTime) -> Result<bool, String> {
-    use chrono::{Datelike, Timelike};
+/// Days-from-civil inverse (Howard Hinnant's algorithm): unix days -> (y, m, d).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+pub fn cron_matches(expr: &str, unix_seconds: i64) -> Result<bool, String> {
     let fields: Vec<&str> = expr.split_whitespace().collect();
     let f = if fields.len() == 6 {
         &fields[1..]
@@ -260,11 +273,14 @@ pub fn cron_matches(expr: &str, dt: chrono::NaiveDateTime) -> Result<bool, Strin
     if f.len() != 5 {
         return Err(format!("cron expression must have 5 fields: {expr}"));
     }
-    let dow = dt.weekday().num_days_from_sunday() as i64;
-    Ok(cron_field_matches(f[0], dt.minute() as i64, 0, 59)?
-        && cron_field_matches(f[1], dt.hour() as i64, 0, 23)?
-        && cron_field_matches(f[2], dt.day() as i64, 1, 31)?
-        && cron_field_matches(f[3], dt.month() as i64, 1, 12)?
+    let days = unix_seconds.div_euclid(86_400);
+    let secs = unix_seconds.rem_euclid(86_400);
+    let (_year, month, day) = civil_from_days(days);
+    let dow = (days + 4).rem_euclid(7); // 1970-01-01 was Thursday (4, Sunday=0)
+    Ok(cron_field_matches(f[0], secs / 60 % 60, 0, 59)?
+        && cron_field_matches(f[1], secs / 3600, 0, 23)?
+        && cron_field_matches(f[2], day as i64, 1, 31)?
+        && cron_field_matches(f[3], month as i64, 1, 12)?
         && cron_field_matches(f[4], dow, 0, 6)?)
 }
 
@@ -1123,11 +1139,9 @@ jobs:
         assert!(patternset_matches(Some("main -dev"), "main", "main"));
         assert!(!patternset_matches(Some("main -main"), "main", "main"));
         assert!(patternset_matches(None, "main", "main"));
-        use chrono::NaiveDateTime;
-        let dt: NaiveDateTime = "2026-12-21T03:00:00".parse().unwrap(); // Monday
-        assert!(cron_matches("0 3 * * 1-5", dt).unwrap());
-        let dt2: NaiveDateTime = "2026-12-21T04:00:00".parse().unwrap();
-        assert!(!cron_matches("0 3 * * 1-5", dt2).unwrap());
+        // 2026-12-21 03:00 UTC (Monday) and 04:00 UTC as unix seconds.
+        assert!(cron_matches("0 3 * * 1-5", 1_797_822_000).unwrap());
+        assert!(!cron_matches("0 3 * * 1-5", 1_797_822_000 + 3600).unwrap());
         assert_eq!(cron_triggers(job), vec!["0 3 * * 1-5".to_string()]);
         let (name, yaml) = kubernetes_job_yaml(
             "My Job!",

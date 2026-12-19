@@ -23,7 +23,7 @@ weld-web = { path = "../weld-web" }
 weld-query = { path = "../weld-query" }
 weld-ci = { path = "../weld-ci" }
 weld-search = { path = "../weld-search" }
-sha2 = "0.10"
+sha2 = "0.11"
 futures-util = "0.3"
 ureq = { version = "2", features = ["json"] }
 pulldown-cmark = "0.12"
@@ -34,8 +34,7 @@ aes-gcm = "0.10"
 zip = "2"
 serde_yaml = "0.9"
 portable-pty = "0.8"
-rsa = { version = "0.9", features = ["sha2"] }
+rsa = "0.10"
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
-chrono = "0.4"
 md-5 = "0.10"
 russh = "0.66"

@@ -6146,8 +6146,11 @@ async fn cron_loop(state: AppState) {
         std::collections::HashMap::new();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-        let now = chrono::Utc::now().naive_utc();
-        let minute_key = now.and_utc().timestamp() / 60;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let minute_key = now / 60;
         let projects = {
             let db = state.db.lock().unwrap();
             db.list_projects().unwrap_or_default()
@@ -7679,11 +7682,45 @@ fn verify_oidc_token(
         b64url_decode(jwk["n"].as_str().ok_or("jwk missing n")?).ok_or("bad n encoding")?;
     let e_bytes =
         b64url_decode(jwk["e"].as_str().ok_or("jwk missing e")?).ok_or("bad e encoding")?;
-    let pubkey = rsa::RsaPublicKey::new(
-        rsa::BigUint::from_bytes_be(&n_bytes),
-        rsa::BigUint::from_bytes_be(&e_bytes),
-    )
-    .map_err(|e| e.to_string())?;
+    // Build SPKI DER for the RSA public key (rsa 0.10 dropped BigUint).
+    fn der_len(len: usize) -> Vec<u8> {
+        if len < 128 {
+            vec![len as u8]
+        } else if len < 256 {
+            vec![0x81, len as u8]
+        } else {
+            vec![0x82, (len >> 8) as u8, len as u8]
+        }
+    }
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        v.extend(der_len(content.len()));
+        v.extend_from_slice(content);
+        v
+    }
+    fn der_int(bytes: &[u8]) -> Vec<u8> {
+        let mut content = Vec::new();
+        if bytes.first().map(|b| b & 0x80 != 0).unwrap_or(false) {
+            content.push(0);
+        }
+        content.extend_from_slice(bytes);
+        der_tlv(0x02, &content)
+    }
+    let mut pkcs1 = der_int(&n_bytes);
+    pkcs1.extend(der_int(&e_bytes));
+    let pkcs1 = der_tlv(0x30, &pkcs1);
+    let alg_id = vec![
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+    ];
+    let mut bit_string = vec![0x00];
+    bit_string.extend(pkcs1);
+    let mut spki_body = der_tlv(0x30, &alg_id);
+    spki_body.extend(der_tlv(0x03, &bit_string));
+    let spki = der_tlv(0x30, &spki_body);
+    let pubkey = {
+        use rsa::pkcs8::DecodePublicKey as _;
+        rsa::PublicKey::from_public_key_der(&spki).map_err(|e| e.to_string())?
+    };
     let signing_input = format!("{header_b64}.{payload_b64}");
     let sig_bytes = b64url_decode(sig_b64).ok_or("bad signature encoding")?;
     let signature =
