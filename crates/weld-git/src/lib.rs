@@ -393,6 +393,21 @@ pub fn rev_count(repo: &Path, rev: &str) -> Result<i64, String> {
     raw.trim().parse::<i64>().map_err(|e| e.to_string())
 }
 
+/// Unified diff between two revisions (`git diff a b`).
+pub fn diff_range(repo: &Path, a: &str, b: &str) -> Result<String, String> {
+    for rev in [a, b] {
+        if rev.is_empty()
+            || rev.starts_with('-')
+            || !rev.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '~' | '^')
+            })
+        {
+            return Err(format!("invalid revision: {rev}"));
+        }
+    }
+    run(repo, &["diff", "--stat", "-p", a, b])
+}
+
 /// File contents at `rev:path`.
 pub fn show_file(repo: &Path, rev: &str, path: &str) -> Result<String, String> {
     run(repo, &["show", &format!("{rev}:{path}")])

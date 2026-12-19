@@ -374,9 +374,10 @@ async fn project_files(
         rows = "<tr><td class='muted'>Empty repository (no commits yet).</td></tr>".into();
     }
     let body = format!(
-        "<div class='card'><h1>Files — {}</h1><p><a href='/projects/{}'>Overview</a></p>\
+        "<div class='card'><h1>Files — {}</h1><p><a href='/projects/{}'>Overview</a> · <a href='/projects/{}/~compare'>Compare revisions</a></p>\
 <p>Clone URL: <code>{}</code> (append to the server origin; push needs login or Basic auth)</p>\
 <table><thead><tr><th>Name</th><th>Object</th></tr></thead><tbody>{rows}</tbody></table></div>",
+        weld_web::esc(&p.path),
         weld_web::esc(&p.path),
         weld_web::esc(&p.path),
         weld_web::esc(&format!("/projects/{}.git", p.path))
@@ -4706,6 +4707,47 @@ fn project_from_ssh_path(state: &AppState, raw: &str) -> Option<weld_db::Project
     db.project_by_path(name).ok()?
 }
 
+#[derive(Deserialize)]
+struct CompareParam {
+    a: Option<String>,
+    b: Option<String>,
+}
+
+async fn compare_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(qp): Query<CompareParam>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let a = qp.a.clone().unwrap_or_else(|| "HEAD~1".to_string());
+    let b = qp.b.clone().unwrap_or_else(|| "HEAD".to_string());
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let diff = weld_git::diff_range(&bare, &a, &b).unwrap_or_else(|e| format!("(no diff: {e})"));
+    let truncated: String = diff.chars().take(200_000).collect();
+    let body = format!(
+        "<div class='card'><h1>Compare — {}</h1>\
+<form method='get' action='/projects/{}/~compare'>\
+<input name='a' value='{}' placeholder='from revision'> → <input name='b' value='{}' placeholder='to revision'> <button>Compare</button></form>\
+<pre>{}</pre></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path),
+        weld_web::esc(&a),
+        weld_web::esc(&b),
+        weld_web::esc(&truncated)
+    );
+    Html(weld_web::page(
+        "Compare",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -5293,6 +5335,7 @@ fn router(state: AppState) -> Router {
             "/projects/{name}/~wiki/{page}",
             get(wiki_page).post(wiki_save),
         )
+        .route("/projects/{name}/~compare", get(compare_page))
         .route("/~code-search/text", get(code_search_text))
         .route("/~code-search/files", get(code_search_files))
         .route("/~code-search/symbols", get(code_search_symbols))
