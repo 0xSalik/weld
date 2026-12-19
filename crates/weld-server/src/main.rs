@@ -1,5 +1,6 @@
 //! Weld server binary: P1 foundations (config, DB, auth, projects, UI shell).
 //! Default HTTP port 6610 (compat with old server.properties).
+#![allow(dead_code)]
 
 use axum::{
     body::{Body, Bytes},
@@ -4040,28 +4041,6 @@ async fn api_projects(State(s): State<AppState>, headers: HeaderMap) -> Response
     .into_response()
 }
 
-async fn api_issues(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Query(qp): Query<PackParam>,
-) -> Response {
-    if api_auth(&s, &headers).is_none() {
-        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
-    }
-    let project_id = match &qp.name {
-        Some(n) => {
-            let db = s.db.lock().unwrap();
-            db.project_by_path(n).ok().flatten().map(|p| p.id)
-        }
-        None => None,
-    };
-    let issues = {
-        let db = s.db.lock().unwrap();
-        db.list_issues(project_id).unwrap_or_default()
-    };
-    axum::Json(serde_json::json!(issues.iter().map(|i| serde_json::json!({"project_id": i.project_id, "number": i.number, "title": i.title, "state": i.state, "labels": i.labels})).collect::<Vec<_>>())).into_response()
-}
-
 #[derive(Deserialize)]
 struct ApiIssueCreate {
     project: String,
@@ -4099,17 +4078,6 @@ async fn api_issue_create(
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
-}
-
-async fn api_pulls(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    if api_auth(&s, &headers).is_none() {
-        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
-    }
-    let pulls = {
-        let db = s.db.lock().unwrap();
-        db.list_pulls(None).unwrap_or_default()
-    };
-    axum::Json(serde_json::json!(pulls.iter().map(|p| serde_json::json!({"project_id": p.project_id, "number": p.number, "title": p.title, "state": p.state})).collect::<Vec<_>>())).into_response()
 }
 
 async fn api_builds(State(s): State<AppState>, headers: HeaderMap) -> Response {
@@ -8821,6 +8789,2329 @@ async fn api_palette(
     axum::Json(serde_json::json!({"groups": groups})).into_response()
 }
 
+// ---- JSON API for the Svelte SPA ----
+
+fn user_json(u: &weld_db::User) -> serde_json::Value {
+    serde_json::json!({"id": u.id, "name": u.name, "email": u.email, "is_admin": u.is_admin, "totp_enabled": u.totp_enabled})
+}
+
+fn json_err(status: StatusCode, msg: &str) -> Response {
+    (status, axum::Json(serde_json::json!({"error": msg}))).into_response()
+}
+
+fn api_current_user(s: &AppState, headers: &HeaderMap) -> Result<weld_db::User, Response> {
+    api_auth(s, headers)
+        .ok_or_else(|| json_err(StatusCode::UNAUTHORIZED, "authentication required"))
+}
+
+#[derive(Deserialize)]
+struct AuthForm {
+    name: Option<String>,
+    email: Option<String>,
+    password: String,
+}
+
+async fn api_auth_signup(
+    State(s): State<AppState>,
+    axum::Json(f): axum::Json<AuthForm>,
+) -> Response {
+    let (name, email) = (f.name.unwrap_or_default(), f.email.unwrap_or_default());
+    if f.password.len() < 8 || name.trim().is_empty() || !email.contains('@') {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "name/email invalid or password shorter than 8",
+        );
+    }
+    let hash = match weld_auth::hash_password(&f.password) {
+        Ok(h) => h,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    let token = weld_auth::new_token();
+    let created = {
+        let db = s.db.lock().unwrap();
+        match db.create_user(name.trim(), email.trim(), &hash) {
+            Ok(u) => db.create_session(&token, u.id).map(|_| u),
+            Err(e) => Err(e),
+        }
+    };
+    match created {
+        Ok(_u) => with_flash(session_redirect(&token, "/"), "Welcome to Weld"),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &format!("signup failed: {e}")),
+    }
+}
+
+async fn api_auth_login(
+    State(s): State<AppState>,
+    axum::Json(f): axum::Json<AuthForm>,
+) -> Response {
+    let name = f.name.unwrap_or_default();
+    let user = {
+        let db = s.db.lock().unwrap();
+        db.user_by_name(&name).ok().flatten()
+    };
+    let user = match user {
+        Some(u) if !u.disabled && weld_auth::verify_password(&f.password, &u.pass_hash) => u,
+        _ => return json_err(StatusCode::UNAUTHORIZED, "invalid name or password"),
+    };
+    if user.totp_enabled && !user.totp_secret.is_empty() {
+        let pending = weld_auth::new_token();
+        let now = s.db.lock().unwrap().now_unix();
+        let _ = s.db.lock().unwrap().create_pending_token(
+            user.id,
+            "2fa",
+            &sha256_hex(pending.as_bytes()),
+            now + 600,
+        );
+        let mut resp = axum::Json(serde_json::json!({"two_factor": true})).into_response();
+        resp.headers_mut().append(
+            header::SET_COOKIE,
+            axum::http::HeaderValue::from_str(&format!(
+                "weld_2fa_pending={pending}; HttpOnly; Path=/; SameSite=Lax"
+            ))
+            .unwrap(),
+        );
+        return resp;
+    }
+    let token = weld_auth::new_token();
+    let _ = s.db.lock().unwrap().create_session(&token, user.id);
+    let mut resp = axum::Json(serde_json::json!({"user": user_json(&user)})).into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        axum::http::HeaderValue::from_str(&format!(
+            "weld_session={token}; HttpOnly; Path=/; SameSite=Lax"
+        ))
+        .unwrap(),
+    );
+    resp
+}
+
+async fn api_auth_2fa(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<TotpCodeForm>,
+) -> Response {
+    let Some(pending) = pending_cookie(&headers) else {
+        return json_err(StatusCode::UNAUTHORIZED, "no pending two-factor session");
+    };
+    let hash = sha256_hex(pending.as_bytes());
+    let (uid, now) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.pending_user("2fa", &hash, db.now_unix()).ok().flatten(),
+            db.now_unix(),
+        )
+    };
+    let Some(uid) = uid else {
+        return json_err(StatusCode::UNAUTHORIZED, "two-factor session expired");
+    };
+    let user = {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(uid).ok().flatten()
+    };
+    let Some(user) = user else {
+        return json_err(StatusCode::UNAUTHORIZED, "user not found");
+    };
+    if !totp_verify(&user.totp_secret, &f.code) {
+        return json_err(StatusCode::UNAUTHORIZED, "invalid authenticator code");
+    }
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .consume_pending_token("2fa", &hash, now);
+    let token = weld_auth::new_token();
+    let _ = s.db.lock().unwrap().create_session(&token, user.id);
+    let mut resp = axum::Json(serde_json::json!({"user": user_json(&user)})).into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        axum::http::HeaderValue::from_str(&format!(
+            "weld_session={token}; HttpOnly; Path=/; SameSite=Lax"
+        ))
+        .unwrap(),
+    );
+    resp
+}
+
+async fn api_auth_me(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    match api_current_user(&s, &headers) {
+        Ok(u) => axum::Json(serde_json::json!({"user": user_json(&u)})).into_response(),
+        Err(r) => r,
+    }
+}
+
+async fn api_auth_logout(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(t) = cookie_token(&headers) {
+        if let Ok(db) = s.db.lock() {
+            let _ = db.delete_session(&t);
+        }
+    }
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct ProjectCreateJson {
+    name: String,
+    description: Option<String>,
+}
+
+async fn api_project_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<ProjectCreateJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.create_project(
+            f.name.trim(),
+            None,
+            f.description.as_deref().unwrap_or("").trim(),
+        )
+    };
+    let project = match project {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, project.id);
+    if let Err(e) = weld_git::init_bare(&bare) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+    write_hook_files(&s.data_dir, s.port, project.id);
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .audit(Some(user.id), "project.create", &project.path);
+    axum::Json(serde_json::json!({"project": {"id": project.id, "path": project.path, "description": project.description}})).into_response()
+}
+
+async fn api_project_detail(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() && current_user(&s, &headers).is_none() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let entries = weld_git::ls_tree(&bare, "HEAD", "").unwrap_or_default();
+    let head = weld_git::head_oid(&bare);
+    let last = if head.is_empty() {
+        Vec::new()
+    } else {
+        let cached = {
+            let db = s.db.lock().unwrap();
+            db.last_commit_cache_get(p.id, &head).unwrap_or_default()
+        };
+        if cached.is_empty() && !entries.is_empty() {
+            let computed: Vec<(String, String, String, String)> =
+                weld_git::last_commit_per_path(&bare, "HEAD")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|lc| (lc.path, lc.author, lc.subject, lc.date))
+                    .collect();
+            let _ =
+                s.db.lock()
+                    .unwrap()
+                    .last_commit_cache_put(p.id, &head, &computed);
+            computed
+        } else {
+            cached
+        }
+    };
+    let files: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            let hit = if e.kind == "tree" {
+                last.iter()
+                    .find(|(path, _, _, _)| path.starts_with(&format!("{}/", e.name)))
+            } else {
+                last.iter().find(|(path, _, _, _)| path == &e.name)
+            };
+            serde_json::json!({
+                "name": e.name, "kind": e.kind, "oid": e.oid,
+                "author": hit.map(|h| h.1.clone()).unwrap_or_default(),
+                "message": hit.map(|h| h.2.clone()).unwrap_or_default(),
+                "date": hit.map(|h| h.3.clone()).unwrap_or_default(),
+            })
+        })
+        .collect();
+    let branches = weld_git::branches(&bare).unwrap_or_default();
+    let tags = weld_git::tags(&bare).unwrap_or_default();
+    let log = weld_git::log_oneline(&bare, "HEAD", 10).unwrap_or_default();
+    axum::Json(serde_json::json!({
+        "project": {"id": p.id, "path": p.path, "name": p.name, "description": p.description},
+        "files": files, "branches": branches, "tags": tags, "log": log,
+        "head": head, "default_branch": weld_git::default_branch(&bare),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RevParam {
+    rev: Option<String>,
+    path: Option<String>,
+}
+
+async fn api_project_tree(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(qp): Query<RevParam>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let rev = qp.rev.as_deref().unwrap_or("HEAD");
+    let sub = qp.path.as_deref().unwrap_or("");
+    let entries = weld_git::ls_tree(&bare, rev, sub).unwrap_or_default();
+    axum::Json(serde_json::json!({"entries": entries.iter().map(|e| serde_json::json!({"name": e.name, "kind": e.kind, "oid": e.oid})).collect::<Vec<_>>()}))
+        .into_response()
+}
+
+async fn api_project_file(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(qp): Query<RevParam>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let rev = qp.rev.as_deref().unwrap_or("HEAD");
+    let path = qp.path.as_deref().unwrap_or("");
+    match weld_git::show_file(&bare, rev, path) {
+        Ok(content) => {
+            axum::Json(serde_json::json!({"path": path, "rev": rev, "content": content}))
+                .into_response()
+        }
+        Err(e) => json_err(StatusCode::NOT_FOUND, &e),
+    }
+}
+
+async fn api_project_blame(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(qp): Query<RevParam>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let path = qp.path.as_deref().unwrap_or("");
+    match weld_git::blame(&bare, path) {
+        Ok(text) => axum::Json(serde_json::json!({"text": text})).into_response(),
+        Err(e) => json_err(StatusCode::NOT_FOUND, &e),
+    }
+}
+
+async fn api_project_commits(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let log = weld_git::log_oneline(&bare, "HEAD", 50).unwrap_or_default();
+    let commits: Vec<serde_json::Value> = log
+        .iter()
+        .map(|line| {
+            let oid = line.split_whitespace().next().unwrap_or("");
+            serde_json::json!({"oid": oid, "line": line})
+        })
+        .collect();
+    axum::Json(serde_json::json!({"commits": commits})).into_response()
+}
+
+async fn api_project_commit(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, oid)): Path<(String, String)>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let text = weld_git::show_revision(&bare, &oid).unwrap_or_default();
+    let author_email = weld_git::commit_author_email(&bare, &oid).unwrap_or_default();
+    let sig = {
+        let author = {
+            let db = s.db.lock().unwrap();
+            db.user_by_email(&author_email).ok().flatten()
+        };
+        match author {
+            Some(author) => {
+                let keys = {
+                    let db = s.db.lock().unwrap();
+                    db.list_gpg_keys(author.id).unwrap_or_default()
+                };
+                keys.first()
+                    .and_then(|k| {
+                        weld_git::verify_commit_signature(&bare, &oid, &k.public_key).ok()
+                    })
+                    .unwrap_or_default()
+            }
+            None => String::new(),
+        }
+    };
+    axum::Json(serde_json::json!({"oid": oid, "text": text, "signature": sig, "author_email": author_email})).into_response()
+}
+
+#[derive(Deserialize)]
+struct CompareQuery {
+    a: Option<String>,
+    b: Option<String>,
+}
+
+async fn api_project_compare(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(qp): Query<CompareQuery>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let a = qp.a.as_deref().unwrap_or("HEAD~1");
+    let b = qp.b.as_deref().unwrap_or("HEAD");
+    match weld_git::diff_range(&bare, a, b) {
+        Ok(text) => axum::Json(serde_json::json!({"a": a, "b": b, "text": text.chars().take(200_000).collect::<String>()})).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+fn issue_json(s: &AppState, i: &weld_db::Issue) -> serde_json::Value {
+    let author = {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(i.author_id)
+            .ok()
+            .flatten()
+            .map(|u| u.name)
+            .unwrap_or_default()
+    };
+    let assignee = i.assignee_id.and_then(|aid| {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(aid).ok().flatten().map(|u| u.name)
+    });
+    serde_json::json!({
+        "id": i.id, "number": i.number, "title": i.title, "body": i.body,
+        "state": i.state, "labels": i.labels, "author": author, "assignee": assignee,
+        "project_id": i.project_id, "iteration_id": i.iteration_id,
+    })
+}
+
+async fn api_issues_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<PackParam>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let project_id = match &qp.name {
+        Some(n) => {
+            let db = s.db.lock().unwrap();
+            match db.project_by_path(n).ok().flatten() {
+                Some(p) => Some(p.id),
+                None => return json_err(StatusCode::NOT_FOUND, "project not found"),
+            }
+        }
+        None => None,
+    };
+    let all = {
+        let db = s.db.lock().unwrap();
+        db.list_issues(project_id).unwrap_or_default()
+    };
+    let filtered = match filter_issues(&s, all, None, Some(&user.name)) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+    };
+    axum::Json(serde_json::json!({"issues": filtered.iter().map(|i| issue_json(&s, i)).collect::<Vec<_>>()})).into_response()
+}
+
+async fn api_issue_detail(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (p, i) = match lookup_issue(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let (comments, work_total, iterations, reactions, watching) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.issue_comments(i.id).unwrap_or_default(),
+            db.issue_work_total(i.id).unwrap_or(0),
+            db.list_iterations(p.id).unwrap_or_default(),
+            db.reaction_counts("issue", i.id).unwrap_or_default(),
+            db.is_watching("issue", i.id, user.id).unwrap_or(false),
+        )
+    };
+    axum::Json(serde_json::json!({
+        "issue": issue_json(&s, &i),
+        "comments": comments,
+        "work_total_minutes": work_total,
+        "iterations": iterations.iter().map(|it| serde_json::json!({"id": it.id, "name": it.name})).collect::<Vec<_>>(),
+        "reactions": reactions.iter().map(|(e,n)| serde_json::json!({"emoji": e, "count": n})).collect::<Vec<_>>(),
+        "watching": watching,
+        "project_path": p.path,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct IssueUpdateJson {
+    state: Option<String>,
+    labels: Option<String>,
+    assignee: Option<String>,
+    iteration_id: Option<i64>,
+}
+
+async fn api_issue_update(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    axum::Json(f): axum::Json<IssueUpdateJson>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let (p, i) = match lookup_issue(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let (assignee_id, iteration_id) = {
+        let db = s.db.lock().unwrap();
+        let aid = match &f.assignee {
+            Some(a) if !a.trim().is_empty() => {
+                db.user_by_name(a.trim()).ok().flatten().map(|u| u.id)
+            }
+            _ => i.assignee_id,
+        };
+        let iid = f.iteration_id.or(i.iteration_id).filter(|v| *v > 0);
+        (aid, iid)
+    };
+    let state = f.state.clone().unwrap_or_else(|| i.state.clone());
+    let labels = f.labels.clone().unwrap_or_else(|| i.labels.clone());
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .update_issue(i.id, &state, &labels, assignee_id, iteration_id);
+    let _ = p;
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct WorkJson {
+    minutes: i64,
+    note: Option<String>,
+}
+
+async fn api_issue_work(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    axum::Json(f): axum::Json<WorkJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (_p, i) = match lookup_issue(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let _ = s.db.lock().unwrap().add_issue_work(
+        i.id,
+        user.id,
+        f.minutes.max(0),
+        f.note.as_deref().unwrap_or(""),
+    );
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_issue_comment(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    axum::Json(f): axum::Json<BodyForm>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (p, i) = match lookup_issue(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .add_issue_comment(i.id, user.id, &f.body);
+    let mut recipients =
+        s.db.lock()
+            .unwrap()
+            .watchers("issue", i.id)
+            .unwrap_or_default();
+    recipients.push(i.author_id);
+    if let Some(a) = i.assignee_id {
+        recipients.push(a);
+    }
+    notify_many(
+        &s,
+        &recipients,
+        Some(user.id),
+        "issue.comment",
+        &format!("Comment on issue #{}: {}", i.number, i.title),
+        &format!("/projects/{}/~issues/{}", p.path, i.number),
+    );
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_issue_reaction(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    axum::Json(f): axum::Json<ReactionForm>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (_p, i) = match lookup_issue(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .toggle_reaction("issue", i.id, user.id, f.emoji.trim());
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_issue_watch(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (_p, i) = match lookup_issue(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let watching =
+        s.db.lock()
+            .unwrap()
+            .toggle_watch("issue", i.id, user.id)
+            .unwrap_or(false);
+    axum::Json(serde_json::json!({"watching": watching})).into_response()
+}
+
+async fn api_iterations(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let iters = {
+        let db = s.db.lock().unwrap();
+        db.list_iterations(p.id).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({"iterations": iters.iter().map(|it| serde_json::json!({"id": it.id, "name": it.name})).collect::<Vec<_>>()})).into_response()
+}
+
+#[derive(Deserialize)]
+struct IterationJson {
+    name: String,
+}
+
+async fn api_iteration_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    axum::Json(f): axum::Json<IterationJson>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    match s.db.lock().unwrap().create_iteration(p.id, f.name.trim()) {
+        Ok(it) => axum::Json(serde_json::json!({"id": it.id, "name": it.name})).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+fn pull_json(s: &AppState, pr: &weld_db::PullRequest) -> serde_json::Value {
+    let author = {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(pr.author_id)
+            .ok()
+            .flatten()
+            .map(|u| u.name)
+            .unwrap_or_default()
+    };
+    serde_json::json!({
+        "id": pr.id, "number": pr.number, "title": pr.title, "body": pr.body,
+        "state": pr.state, "source_branch": pr.source_branch, "target_branch": pr.target_branch,
+        "author": author, "merge_strategy": pr.merge_strategy, "project_id": pr.project_id,
+    })
+}
+
+async fn api_pulls_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<PackParam>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let project_id = match &qp.name {
+        Some(n) => {
+            let db = s.db.lock().unwrap();
+            db.project_by_path(n).ok().flatten().map(|p| p.id)
+        }
+        None => None,
+    };
+    let pulls = {
+        let db = s.db.lock().unwrap();
+        db.list_pulls(project_id).unwrap_or_default()
+    };
+    axum::Json(
+        serde_json::json!({"pulls": pulls.iter().map(|pr| pull_json(&s, pr)).collect::<Vec<_>>()}),
+    )
+    .into_response()
+}
+
+async fn api_pull_detail(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (p, pr) = match lookup_pull(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let ahead =
+        weld_git::log_range(&bare, &pr.target_branch, &pr.source_branch).unwrap_or_default();
+    let (activity, approvals, reactions, watching) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.pr_activity(pr.id).unwrap_or_default(),
+            db.pr_approval_count(pr.id).unwrap_or(0),
+            db.reaction_counts("pull", pr.id).unwrap_or_default(),
+            db.is_watching("pull", pr.id, user.id).unwrap_or(false),
+        )
+    };
+    let required = {
+        let db = s.db.lock().unwrap();
+        db.list_protection(p.id)
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| pattern_matches(&r.pattern, &pr.target_branch))
+            .map(|r| r.required_approvals)
+            .max()
+            .unwrap_or(0)
+    };
+    axum::Json(serde_json::json!({
+        "pull": pull_json(&s, &pr),
+        "commits_ahead": ahead,
+        "comments": activity,
+        "approvals": approvals,
+        "required_approvals": required,
+        "reactions": reactions.iter().map(|(e,n)| serde_json::json!({"emoji": e, "count": n})).collect::<Vec<_>>(),
+        "watching": watching,
+        "project_path": p.path,
+    }))
+    .into_response()
+}
+
+async fn api_pull_comment(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    axum::Json(f): axum::Json<BodyForm>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (p, pr) = match lookup_pull(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let _ = s.db.lock().unwrap().add_pr_comment(pr.id, user.id, &f.body);
+    let mut recipients =
+        s.db.lock()
+            .unwrap()
+            .watchers("pull", pr.id)
+            .unwrap_or_default();
+    recipients.push(pr.author_id);
+    notify_many(
+        &s,
+        &recipients,
+        Some(user.id),
+        "pull.comment",
+        &format!("Comment on pull request #{}: {}", pr.number, pr.title),
+        &format!("/projects/{}/~pulls/{}", p.path, pr.number),
+    );
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_pull_review(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    axum::Json(f): axum::Json<ReviewForm>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (p, pr) = match lookup_pull(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .add_pr_review(pr.id, user.id, &f.state, &f.body);
+    let mut recipients =
+        s.db.lock()
+            .unwrap()
+            .watchers("pull", pr.id)
+            .unwrap_or_default();
+    recipients.push(pr.author_id);
+    notify_many(
+        &s,
+        &recipients,
+        Some(user.id),
+        "pull.review",
+        &format!(
+            "Review ({}) on pull request #{}: {}",
+            f.state, pr.number, pr.title
+        ),
+        &format!("/projects/{}/~pulls/{}", p.path, pr.number),
+    );
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_pull_merge(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (p, pr) = match lookup_pull(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let required = {
+        let db = s.db.lock().unwrap();
+        db.list_protection(p.id)
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| pattern_matches(&r.pattern, &pr.target_branch))
+            .map(|r| r.required_approvals)
+            .max()
+            .unwrap_or(0)
+    };
+    if required > 0 {
+        let approvals = s.db.lock().unwrap().pr_approval_count(pr.id).unwrap_or(0);
+        if approvals < required {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                &format!(
+                    "merge blocked by branch protection: {approvals}/{required} required approvals"
+                ),
+            );
+        }
+    }
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    match weld_git::merge_pull(
+        &bare,
+        &pr.source_branch,
+        &pr.target_branch,
+        &pr.merge_strategy,
+        &user.name,
+        &user.email,
+    ) {
+        Ok(()) => {
+            let _ = s.db.lock().unwrap().set_pull_state(pr.id, "merged");
+            let _ = enqueue_triggered(
+                &s,
+                &p,
+                &pr.source_branch.clone(),
+                "",
+                TriggerKind::PullMerged,
+            );
+            let mut recipients =
+                s.db.lock()
+                    .unwrap()
+                    .watchers("pull", pr.id)
+                    .unwrap_or_default();
+            recipients.push(pr.author_id);
+            notify_many(
+                &s,
+                &recipients,
+                Some(user.id),
+                "pull.merged",
+                &format!("Pull request #{} merged: {}", pr.number, pr.title),
+                &format!("/projects/{}/~pulls/{}", p.path, pr.number),
+            );
+            fire_webhooks(
+                s.clone(),
+                p.id,
+                "pull.merged",
+                serde_json::json!({"project": p.path, "number": pr.number, "title": pr.title}),
+            );
+            axum::Json(serde_json::json!({"ok": true, "state": "merged"})).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &format!("merge failed: {e}")),
+    }
+}
+
+async fn api_pull_state(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let (target_state, kind) =
+        if headers.get("x-target-state").and_then(|v| v.to_str().ok()) == Some("open") {
+            ("open", TriggerKind::PullOpened)
+        } else {
+            ("discarded", TriggerKind::PullDiscarded)
+        };
+    let (p, pr) = match lookup_pull(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let _ = s.db.lock().unwrap().set_pull_state(pr.id, target_state);
+    if target_state == "discarded" {
+        let _ = enqueue_triggered(&s, &p, &pr.source_branch.clone(), "", kind);
+    }
+    axum::Json(serde_json::json!({"ok": true, "state": target_state})).into_response()
+}
+
+async fn api_pull_reaction(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    axum::Json(f): axum::Json<ReactionForm>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (_p, pr) = match lookup_pull(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .toggle_reaction("pull", pr.id, user.id, f.emoji.trim());
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_pull_watch(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (_p, pr) = match lookup_pull(&s, &name, number) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let watching =
+        s.db.lock()
+            .unwrap()
+            .toggle_watch("pull", pr.id, user.id)
+            .unwrap_or(false);
+    axum::Json(serde_json::json!({"watching": watching})).into_response()
+}
+
+fn build_json(b: &weld_db::Build) -> serde_json::Value {
+    serde_json::json!({
+        "id": b.id, "number": b.number, "job_name": b.job_name, "branch": b.branch,
+        "status": b.status, "executor": b.executor, "commit_oid": b.commit_oid,
+        "parameters": b.parameters, "project_id": b.project_id,
+    })
+}
+
+async fn api_build_detail(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let b = {
+        let db = s.db.lock().unwrap();
+        db.build_by_id(id).ok().flatten()
+    };
+    let Some(b) = b else {
+        return json_err(StatusCode::NOT_FOUND, "build not found");
+    };
+    let log = read_build_log(&s.data_dir, b.project_id, b.id);
+    let reports = {
+        let db = s.db.lock().unwrap();
+        db.list_build_reports(b.id).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({
+        "build": build_json(&b),
+        "log": log,
+        "reports": reports.iter().map(|r| serde_json::json!({"kind": r.kind, "name": r.name, "summary": r.summary, "filename": r.filename})).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+async fn api_build_cancel(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let _ = s.db.lock().unwrap().set_build_status(id, "cancelled");
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    project: Option<String>,
+    q: Option<String>,
+}
+
+async fn api_search(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(mode): Path<String>,
+    Query(qp): Query<SearchQuery>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let Some(proj_name) = &qp.project else {
+        return axum::Json(serde_json::json!({"hits": []})).into_response();
+    };
+    let p = match lookup_project(&s, proj_name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let q = qp.q.as_deref().unwrap_or("");
+    let hits: Vec<serde_json::Value> = match mode.as_str() {
+        "files" => weld_search::search_files(&bare, "HEAD", q)
+            .unwrap_or_default()
+            .iter()
+            .map(|f| serde_json::json!({"path": f, "url": format!("/projects/{}/~files/{}", p.path, f)}))
+            .collect(),
+        "symbols" => weld_search::search_symbols(&bare, "HEAD", q)
+            .unwrap_or_default()
+            .iter()
+            .map(|h| serde_json::json!({"path": h.path, "line": h.line, "text": h.text, "url": format!("/projects/{}/~files/{}", p.path, h.path)}))
+            .collect(),
+        _ => weld_search::search_text(&bare, "HEAD", q, false, false, false)
+            .unwrap_or_default()
+            .iter()
+            .map(|h| serde_json::json!({"path": h.path, "line": h.line, "text": h.text, "url": format!("/projects/{}/~files/{}", p.path, h.path)}))
+            .collect(),
+    };
+    axum::Json(serde_json::json!({"hits": hits})).into_response()
+}
+
+async fn api_stats(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let sloc = weld_search::sloc_by_extension(&bare, "HEAD").unwrap_or_default();
+    axum::Json(serde_json::json!({
+        "commits": weld_git::rev_count(&bare, "HEAD").unwrap_or(0),
+        "files": weld_git::list_files(&bare, "HEAD").map(|f| f.len()).unwrap_or(0),
+        "branches": weld_git::branches(&bare).unwrap_or_default(),
+        "tags": weld_git::tags(&bare).unwrap_or_default(),
+        "sloc": sloc,
+    }))
+    .into_response()
+}
+
+async fn api_workspaces(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let list = {
+        let db = s.db.lock().unwrap();
+        db.list_workspaces(Some(p.id)).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({"workspaces": list.iter().map(|w| serde_json::json!({"id": w.id, "name": w.name, "branch": w.branch, "image": w.image, "status": w.status})).collect::<Vec<_>>()})).into_response()
+}
+
+#[derive(Deserialize)]
+struct WorkspaceCreateJson {
+    name: String,
+    branch: Option<String>,
+    image: Option<String>,
+    command: Option<String>,
+}
+
+async fn api_workspace_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    axum::Json(f): axum::Json<WorkspaceCreateJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let branch = if f.branch.as_deref().unwrap_or("").trim().is_empty() {
+        "main".to_string()
+    } else {
+        f.branch.clone().unwrap()
+    };
+    let ws = {
+        let db = s.db.lock().unwrap();
+        db.create_workspace(
+            p.id,
+            user.id,
+            f.name.trim(),
+            &branch,
+            f.image.as_deref().unwrap_or("").trim(),
+            f.command.as_deref().unwrap_or(""),
+        )
+    };
+    let ws = match ws {
+        Ok(w) => w,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+    };
+    let dir = workspace_dir(&s.data_dir, ws.id);
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let clone = std::process::Command::new("git")
+        .args(["clone", "-q", "-b", &branch])
+        .arg(&bare)
+        .arg(&dir)
+        .output();
+    if !matches!(&clone, Ok(o) if o.status.success()) {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    if let Some(cmd) = &f.command {
+        if !cmd.trim().is_empty() {
+            let _ = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .current_dir(&dir)
+                .output();
+        }
+    }
+    axum::Json(serde_json::json!({"id": ws.id, "name": ws.name, "status": ws.status}))
+        .into_response()
+}
+
+async fn api_workspace_action(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id, action)): Path<(String, i64, String)>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    match action.as_str() {
+        "start" => {
+            let _ = s.db.lock().unwrap().set_workspace_status(id, "running");
+        }
+        "stop" => {
+            let _ = s.db.lock().unwrap().set_workspace_status(id, "stopped");
+        }
+        "delete" => {
+            let _ = s.db.lock().unwrap().delete_workspace(id);
+            let _ = std::fs::remove_dir_all(s.data_dir.join("workspaces").join(id.to_string()));
+        }
+        _ => return json_err(StatusCode::BAD_REQUEST, "unknown action"),
+    }
+    let _ = name;
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_wiki_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let entries = weld_git::ls_tree(&bare, "HEAD", "wiki").unwrap_or_default();
+    let pages: Vec<String> = entries
+        .iter()
+        .filter_map(|e| e.name.strip_suffix(".md").map(|s| s.to_string()))
+        .collect();
+    axum::Json(serde_json::json!({"pages": pages})).into_response()
+}
+
+async fn api_wiki_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, page)): Path<(String, String)>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let slug = match wiki_slug(&page) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let content =
+        weld_git::show_file(&bare, "HEAD", &format!("wiki/{slug}.md")).unwrap_or_default();
+    axum::Json(
+        serde_json::json!({"page": slug, "content": content, "html": render_markdown(&content)}),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct WikiPutJson {
+    content: String,
+}
+
+async fn api_wiki_put(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, page)): Path<(String, String)>,
+    axum::Json(f): axum::Json<WikiPutJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let slug = match wiki_slug(&page) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    match weld_git::commit_file(
+        &bare,
+        &format!("wiki/{slug}.md"),
+        &f.content,
+        &format!("wiki: update {slug}"),
+        &user.name,
+        &user.email,
+    ) {
+        Ok(()) => axum::Json(serde_json::json!({"ok": true, "page": slug})).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+async fn api_notifications(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let list = {
+        let db = s.db.lock().unwrap();
+        db.list_notifications(user.id, false).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({
+        "unread": list.iter().filter(|n| !n.is_read).count(),
+        "notifications": list.iter().map(|n| serde_json::json!({"id": n.id, "kind": n.kind, "title": n.title, "link": n.link, "read": n.is_read, "created_at": n.created_at})).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+async fn api_notification_read(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let _ = s.db.lock().unwrap().mark_notification_read(user.id, id);
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_notifications_read_all(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let _ = s.db.lock().unwrap().mark_notifications_read(user.id);
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_profile(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (ssh_keys, tokens, gpg_keys) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.list_ssh_keys(user.id).unwrap_or_default(),
+            db.list_access_tokens(user.id).unwrap_or_default(),
+            db.list_gpg_keys(user.id).unwrap_or_default(),
+        )
+    };
+    axum::Json(serde_json::json!({
+        "user": user_json(&user),
+        "ssh_keys": ssh_keys.iter().map(|k| serde_json::json!({"id": k.id, "label": k.label, "fingerprint": k.fingerprint, "public_key": k.public_key})).collect::<Vec<_>>(),
+        "tokens": tokens.iter().map(|t| serde_json::json!({"id": t.id, "name": t.name, "created_at": t.created_at})).collect::<Vec<_>>(),
+        "gpg_keys": gpg_keys.iter().map(|k| serde_json::json!({"id": k.id, "label": k.label, "fingerprint": k.fingerprint})).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct TokenNameJson {
+    name: String,
+}
+
+async fn api_token_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<TokenNameJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let plain = format!("weld_{}", weld_auth::new_token());
+    let _ = s.db.lock().unwrap().create_access_token(
+        user.id,
+        f.name.trim(),
+        &sha256_hex(plain.as_bytes()),
+    );
+    axum::Json(serde_json::json!({"token": plain})).into_response()
+}
+
+async fn api_token_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let _ = s.db.lock().unwrap().delete_access_token(id);
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct SshKeyJson {
+    label: Option<String>,
+    public_key: String,
+}
+
+async fn api_ssh_add(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<SshKeyJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let line = f.public_key.trim().to_string();
+    let fp = ssh_fingerprint(&line);
+    let res = {
+        let db = s.db.lock().unwrap();
+        db.add_ssh_key(user.id, f.label.as_deref().unwrap_or("").trim(), &line, &fp)
+    };
+    match res {
+        Ok(k) => axum::Json(serde_json::json!({"id": k.id, "fingerprint": k.fingerprint}))
+            .into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn api_ssh_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let _ = s.db.lock().unwrap().delete_ssh_key(id);
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct GpgJson {
+    label: Option<String>,
+    public_key: String,
+}
+
+async fn api_gpg_add(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<GpgJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let fp = gpg_fingerprint(&f.public_key);
+    let res = {
+        let db = s.db.lock().unwrap();
+        db.add_gpg_key(
+            user.id,
+            f.label.as_deref().unwrap_or("").trim(),
+            f.public_key.trim(),
+            &fp,
+        )
+    };
+    match res {
+        Ok(k) => axum::Json(serde_json::json!({"id": k.id, "fingerprint": k.fingerprint}))
+            .into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn api_gpg_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let _ = s.db.lock().unwrap().delete_gpg_key(id);
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_totp_setup(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let secret = match totp_rs::Secret::generate_secret().to_encoded() {
+        totp_rs::Secret::Encoded(v) => v,
+        totp_rs::Secret::Raw(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
+    };
+    let _ = s.db.lock().unwrap().set_totp(user.id, &secret, false);
+    let url = format!(
+        "otpauth://totp/Weld:{}?secret={}&issuer=Weld&algorithm=SHA1&digits=6&period=30",
+        urlencode(&user.name),
+        secret
+    );
+    axum::Json(serde_json::json!({"secret": secret, "url": url})).into_response()
+}
+
+async fn api_totp_enable(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<TotpCodeForm>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let stored = {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(user.id).ok().flatten()
+    };
+    let Some(stored) = stored else {
+        return json_err(StatusCode::NOT_FOUND, "user not found");
+    };
+    if totp_verify(&stored.totp_secret, &f.code) {
+        let _ =
+            s.db.lock()
+                .unwrap()
+                .set_totp(user.id, &stored.totp_secret, true);
+        axum::Json(serde_json::json!({"ok": true})).into_response()
+    } else {
+        json_err(StatusCode::UNAUTHORIZED, "invalid code")
+    }
+}
+
+async fn api_totp_disable(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<TotpCodeForm>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if totp_verify(&user.totp_secret, &f.code) {
+        let _ = s.db.lock().unwrap().set_totp(user.id, "", false);
+        axum::Json(serde_json::json!({"ok": true})).into_response()
+    } else {
+        json_err(StatusCode::UNAUTHORIZED, "invalid code")
+    }
+}
+
+async fn api_admin_users(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(_admin) = require_admin(&s, &headers) else {
+        return json_err(StatusCode::FORBIDDEN, "admin access required");
+    };
+    let users = {
+        let db = s.db.lock().unwrap();
+        db.list_users().unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({"users": users.iter().map(user_json).collect::<Vec<_>>()}))
+        .into_response()
+}
+
+async fn api_admin_toggle_disabled(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if require_admin(&s, &headers).is_none() {
+        return json_err(StatusCode::FORBIDDEN, "admin access required");
+    }
+    let current = {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(id).ok().flatten()
+    };
+    if let Some(u) = current {
+        let _ = s.db.lock().unwrap().set_user_disabled(id, !u.disabled);
+    }
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_admin_toggle_admin(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if require_admin(&s, &headers).is_none() {
+        return json_err(StatusCode::FORBIDDEN, "admin access required");
+    }
+    let current = {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(id).ok().flatten()
+    };
+    if let Some(u) = current {
+        let _ = s.db.lock().unwrap().set_user_admin(id, !u.is_admin);
+    }
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_groups(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if require_admin(&s, &headers).is_none() {
+        return json_err(StatusCode::FORBIDDEN, "admin access required");
+    }
+    let groups = {
+        let db = s.db.lock().unwrap();
+        db.list_groups().unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for (gid, gname) in &groups {
+        let members = {
+            let db = s.db.lock().unwrap();
+            db.group_members(*gid).unwrap_or_default()
+        };
+        out.push(serde_json::json!({"id": gid, "name": gname, "members": members}));
+    }
+    axum::Json(serde_json::json!({"groups": out})).into_response()
+}
+
+#[derive(Deserialize)]
+struct GroupCreateJson {
+    name: String,
+}
+
+async fn api_group_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<GroupCreateJson>,
+) -> Response {
+    if require_admin(&s, &headers).is_none() {
+        return json_err(StatusCode::FORBIDDEN, "admin access required");
+    }
+    match s.db.lock().unwrap().create_group(f.name.trim()) {
+        Ok(id) => axum::Json(serde_json::json!({"id": id})).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn api_group_add_member(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(gid): Path<i64>,
+    axum::Json(f): axum::Json<GroupMemberForm>,
+) -> Response {
+    if require_admin(&s, &headers).is_none() {
+        return json_err(StatusCode::FORBIDDEN, "admin access required");
+    }
+    let uid = {
+        let db = s.db.lock().unwrap();
+        db.user_by_name(f.username.trim())
+            .ok()
+            .flatten()
+            .map(|u| u.id)
+    };
+    if let Some(uid) = uid {
+        let _ = s.db.lock().unwrap().add_group_member(gid, uid);
+    }
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_protection(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let rules = {
+        let db = s.db.lock().unwrap();
+        db.list_protection(p.id).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({"rules": rules.iter().map(|r| serde_json::json!({"id": r.id, "pattern": r.pattern, "forbid_force_push": r.forbid_force_push, "required_approvals": r.required_approvals})).collect::<Vec<_>>()})).into_response()
+}
+
+#[derive(Deserialize)]
+struct ProtectionJson {
+    pattern: String,
+    forbid_force_push: bool,
+    required_approvals: i64,
+}
+
+async fn api_protection_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    axum::Json(f): axum::Json<ProtectionJson>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    {
+        let db = s.db.lock().unwrap();
+        let _ = db.set_protection(
+            p.id,
+            f.pattern.trim(),
+            f.forbid_force_push,
+            f.required_approvals,
+        );
+        write_protection_conf(&db, &s.data_dir, p.id);
+    }
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_protection_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, i64)>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    {
+        let db = s.db.lock().unwrap();
+        let _ = db.delete_protection(id);
+        write_protection_conf(&db, &s.data_dir, p.id);
+    }
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_webhooks_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let hooks = {
+        let db = s.db.lock().unwrap();
+        db.list_webhooks(p.id).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({"webhooks": hooks.iter().map(|h| serde_json::json!({"id": h.id, "name": h.name, "url": h.url, "events": h.events})).collect::<Vec<_>>()})).into_response()
+}
+
+#[derive(Deserialize)]
+struct WebhookJson {
+    name: Option<String>,
+    url: String,
+    events: Option<String>,
+    secret: Option<String>,
+}
+
+async fn api_webhook_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    axum::Json(f): axum::Json<WebhookJson>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let res = {
+        let db = s.db.lock().unwrap();
+        db.create_webhook(
+            p.id,
+            f.name.as_deref().unwrap_or("").trim(),
+            f.url.trim(),
+            f.events.as_deref().unwrap_or("push").trim(),
+            f.secret.as_deref().unwrap_or("").trim(),
+        )
+    };
+    match res {
+        Ok(h) => axum::Json(serde_json::json!({"id": h.id})).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn api_webhook_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((_name, id)): Path<(String, i64)>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let _ = s.db.lock().unwrap().delete_webhook(id);
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_secrets_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let names = {
+        let db = s.db.lock().unwrap();
+        db.secret_names(p.id).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({"secrets": names})).into_response()
+}
+
+#[derive(Deserialize)]
+struct SecretJson {
+    name: String,
+    value: String,
+}
+
+async fn api_secret_save(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    axum::Json(f): axum::Json<SecretJson>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let enc = encrypt_secret(&f.value);
+    let _ = s.db.lock().unwrap().set_secret(p.id, f.name.trim(), &enc);
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_secret_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    axum::Json(f): axum::Json<SecretDeleteForm>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let _ = s.db.lock().unwrap().delete_secret(p.id, f.name.trim());
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_storage(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let root = s
+        .data_dir
+        .join("site")
+        .join("projects")
+        .join(p.id.to_string());
+    let quota = {
+        let db = s.db.lock().unwrap();
+        db.project_quota(p.id).unwrap_or(0)
+    };
+    axum::Json(serde_json::json!({"bytes": dir_size(&root), "quota_bytes": quota})).into_response()
+}
+
+#[derive(Deserialize)]
+struct QuotaJson {
+    quota_bytes: i64,
+}
+
+async fn api_storage_quota(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    axum::Json(f): axum::Json<QuotaJson>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .set_project_quota(p.id, f.quota_bytes.max(0));
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_storage_cleanup(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let failed: Vec<i64> = {
+        let db = s.db.lock().unwrap();
+        db.list_builds(Some(p.id), None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b.status == "failed" || b.status == "cancelled")
+            .map(|b| b.id)
+            .collect()
+    };
+    let mut freed = 0u64;
+    for id in &failed {
+        let dir = s
+            .data_dir
+            .join("site")
+            .join("projects")
+            .join(p.id.to_string())
+            .join("builds")
+            .join(format!("{id}-artifacts"));
+        freed += dir_size(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = s.db.lock().unwrap().audit(
+        Some(user.id),
+        "storage.cleanup",
+        &format!("{} ({} bytes)", p.path, freed),
+    );
+    axum::Json(serde_json::json!({"ok": true, "freed_bytes": freed})).into_response()
+}
+
+async fn api_dashboards(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let (custom, counts) = {
+        let db = s.db.lock().unwrap();
+        let custom = db.list_dashboards(user.id).unwrap_or_default();
+        let issues = db.list_issues(None).unwrap_or_default();
+        let pulls = db.list_pulls(None).unwrap_or_default();
+        let builds = db.list_builds(None, None).unwrap_or_default();
+        let projects = db.list_projects().unwrap_or_default();
+        (
+            custom,
+            serde_json::json!({
+                "projects": projects.len(),
+                "open_issues": issues.iter().filter(|i| i.state != "Closed").count(),
+                "open_pulls": pulls.iter().filter(|pr| pr.state == "open").count(),
+                "builds_success": builds.iter().filter(|b| b.status == "success").count(),
+                "builds_total": builds.len(),
+            }),
+        )
+    };
+    axum::Json(serde_json::json!({
+        "counts": counts,
+        "custom": custom.iter().map(|d| serde_json::json!({"id": d.id, "name": d.name, "gadgets": d.gadgets})).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct DashboardJson {
+    name: String,
+    gadgets: String,
+}
+
+async fn api_dashboard_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<DashboardJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match s
+        .db
+        .lock()
+        .unwrap()
+        .create_dashboard(user.id, f.name.trim(), &f.gadgets)
+    {
+        Ok(d) => axum::Json(serde_json::json!({"id": d.id})).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn api_cluster(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let nodes = {
+        let db = s.db.lock().unwrap();
+        db.cluster_nodes().unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({"nodes": nodes.iter().map(|(n, seen)| serde_json::json!({"name": n, "last_seen_at": seen})).collect::<Vec<_>>()})).into_response()
+}
+
+async fn api_audit(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if require_admin(&s, &headers).is_none() {
+        // Audit page was not admin-gated historically; require login at minimum.
+        if api_current_user(&s, &headers).is_err() {
+            return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+        }
+    }
+    let rows = {
+        let db = s.db.lock().unwrap();
+        db.audit_log().unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({"entries": rows.iter().map(|e| serde_json::json!({"id": e.id, "user_id": e.user_id, "action": e.action, "target": e.target, "created_at": e.created_at})).collect::<Vec<_>>()})).into_response()
+}
+
+async fn api_ai_settings(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let settings = {
+        let db = s.db.lock().unwrap();
+        db.ai_settings().unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({
+        "base_url": settings.base_url,
+        "model": settings.model,
+        "has_api_key": !settings.api_key.is_empty(),
+        "api_key_tail": settings.api_key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AiSettingsJson {
+    base_url: Option<String>,
+    api_key: Option<String>,
+    model: Option<String>,
+}
+
+async fn api_ai_settings_save(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<AiSettingsJson>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let settings = weld_db::AiSettings {
+        base_url: f.base_url.unwrap_or_default().trim().to_string(),
+        api_key: f.api_key.unwrap_or_default().trim().to_string(),
+        model: f.model.unwrap_or_default().trim().to_string(),
+    };
+    let _ = s.db.lock().unwrap().set_ai_settings(&settings);
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct AiChatJson {
+    message: String,
+}
+
+async fn api_ai_chat(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<AiChatJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let settings = {
+        let db = s.db.lock().unwrap();
+        db.ai_settings().unwrap_or_default()
+    };
+    let state2 = s.clone();
+    match tokio::task::spawn_blocking(move || {
+        ai_chat_blocking(settings, user.id, state2, f.message)
+    })
+    .await
+    {
+        Ok(Ok(text)) => axum::Json(serde_json::json!({"answer": text})).into_response(),
+        Ok(Err(e)) => axum::Json(serde_json::json!({"error": e})).into_response(),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("ai worker failed: {e}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportJson {
+    name: String,
+    url: String,
+    description: Option<String>,
+}
+
+async fn api_import(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<ImportJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let url = f.url.trim().to_string();
+    if url.is_empty() || url.starts_with('-') {
+        return json_err(StatusCode::BAD_REQUEST, "invalid repository URL");
+    }
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.create_project(
+            f.name.trim(),
+            None,
+            f.description.as_deref().unwrap_or("").trim(),
+        )
+    };
+    let project = match project {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+    };
+    let dest = weld_git::bare_path(&s.data_dir, project.id);
+    let result = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let dest = dest.clone();
+        move || weld_git::fork_bare(std::path::Path::new(&url), &dest)
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {
+            write_hook_files(&s.data_dir, s.port, project.id);
+            let _ =
+                s.db.lock()
+                    .unwrap()
+                    .audit(Some(user.id), "project.import", &project.path);
+            axum::Json(serde_json::json!({"project": {"id": project.id, "path": project.path}}))
+                .into_response()
+        }
+        Ok(Err(e)) => json_err(
+            StatusCode::BAD_REQUEST,
+            &format!("import clone failed: {e}"),
+        ),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("import worker failed: {e}"),
+        ),
+    }
+}
+
+fn comment_views(s: &AppState, p: &weld_db::Project) -> Vec<serde_json::Value> {
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let head_oid = weld_git::head_oid(&bare);
+    let comments = {
+        let db = s.db.lock().unwrap();
+        db.list_code_comments(p.id).unwrap_or_default()
+    };
+    let mut file_lines: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for c in &comments {
+        if !file_lines.contains_key(&c.path) {
+            let content = weld_git::show_file(&bare, "HEAD", &c.path).unwrap_or_default();
+            file_lines.insert(
+                c.path.clone(),
+                content.lines().map(|l| l.trim().to_string()).collect(),
+            );
+        }
+    }
+    comments
+        .iter()
+        .map(|c| {
+            let (disp_line, note) = if c.commit_oid == head_oid || c.line_text.is_empty() {
+                (c.line_start, String::new())
+            } else if let Some(lines) = file_lines.get(&c.path) {
+                let orig = c.line_start.max(1) as usize;
+                match lines.iter().enumerate().filter(|(_, l)| **l == c.line_text).min_by_key(|(idx, _)| idx.abs_diff(orig.saturating_sub(1))) {
+                    Some((idx, _)) => ((idx + 1) as i64, format!("remapped {} → {}", c.line_start, idx + 1)),
+                    None => (c.line_start, format!("line moved/removed since @{}", &c.commit_oid[..c.commit_oid.len().min(8)])),
+                }
+            } else {
+                (c.line_start, String::new())
+            };
+            serde_json::json!({"id": c.id, "path": c.path, "line": disp_line, "original_line": c.line_start, "body": c.body, "resolved": c.resolved, "note": note, "commit_oid": c.commit_oid})
+        })
+        .collect()
+}
+
+async fn api_code_comments(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    axum::Json(serde_json::json!({"comments": comment_views(&s, &p)})).into_response()
+}
+
+#[derive(Deserialize)]
+struct CodeCommentJson {
+    path: String,
+    line_start: i64,
+    body: String,
+}
+
+async fn api_code_comment_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    axum::Json(f): axum::Json<CodeCommentJson>,
+) -> Response {
+    let user = match api_current_user(&s, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let oid = weld_git::head_oid(&bare);
+    let line_text = weld_git::show_file(&bare, "HEAD", f.path.trim())
+        .map(|content| {
+            content
+                .lines()
+                .nth(f.line_start.saturating_sub(1) as usize)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default();
+    let _ = s.db.lock().unwrap().add_code_comment(
+        p.id,
+        &oid,
+        f.path.trim(),
+        f.line_start,
+        &f.body,
+        user.id,
+        &line_text,
+    );
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_code_comment_resolve(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((_name, id)): Path<(String, i64)>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let _ = s.db.lock().unwrap().resolve_code_comment(id);
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn api_spec(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let text = weld_git::show_file(&bare, "HEAD", ".onedev-buildspec.yml").unwrap_or_default();
+    let jobs: Vec<String> = weld_ci::parse_buildspec(&text)
+        .map(|sp| sp.jobs.iter().map(|j| j.name.clone()).collect())
+        .unwrap_or_default();
+    axum::Json(serde_json::json!({"text": text, "jobs": jobs})).into_response()
+}
+
+async fn api_packages(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    let packs = {
+        let db = s.db.lock().unwrap();
+        db.list_packs(Some(p.id), None, None).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({"packages": packs.iter().map(|pk| serde_json::json!({"format": pk.format, "name": pk.name, "version": pk.version, "filename": pk.filename, "size": pk.size, "sha256": pk.blob_sha256})).collect::<Vec<_>>()})).into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -8974,6 +11265,47 @@ async fn lfs_dispatch(
     (StatusCode::NOT_FOUND, "lfs endpoint not found").into_response()
 }
 
+#[derive(rust_embed::Embed)]
+#[folder = "../../ui/build"]
+struct Assets;
+
+/// Serve embedded SvelteKit assets, falling back to index.html for
+/// client-side routes (HTML navigations that are not git endpoints).
+fn serve_spa(path: &str, headers: &HeaderMap) -> Option<Response> {
+    let rel = path.trim_start_matches('/');
+    if !rel.is_empty() {
+        if let Some(file) = Assets::get(rel) {
+            let mime = mime_guess::from_path(rel).first_or_octet_stream();
+            return Some(
+                (
+                    [(header::CONTENT_TYPE, mime.essence_str().to_string())],
+                    Bytes::from(file.data.into_owned()),
+                )
+                    .into_response(),
+            );
+        }
+    }
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let file_ext = rel.rsplit('.').next().unwrap_or("");
+    let looks_like_asset =
+        !file_ext.is_empty() && file_ext.len() <= 5 && rel.contains('.') && !rel.contains('/');
+    if accept.contains("text/html") && !path.contains(".git") && !looks_like_asset {
+        if let Some(index) = Assets::get("index.html") {
+            return Some(
+                (
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    Bytes::from(index.data.into_owned()),
+                )
+                    .into_response(),
+            );
+        }
+    }
+    None
+}
+
 async fn git_fallback(
     State(s): State<AppState>,
     uri: Uri,
@@ -8981,6 +11313,11 @@ async fn git_fallback(
     mut req: Request<Body>,
 ) -> Response {
     let path = uri.path().to_string();
+    if req.method() == axum::http::Method::GET {
+        if let Some(resp) = serve_spa(&path, &headers) {
+            return resp;
+        }
+    }
     let Some(rest) = path.strip_prefix("/projects/") else {
         tracing::debug!(target: "weld::http", method = %req.method(), path = %path, "unmatched route");
         return (StatusCode::NOT_FOUND, "not found").into_response();
@@ -9351,26 +11688,16 @@ async fn branch_delete(
 
 fn router(state: AppState) -> Router {
     Router::new()
-        .route("/", get(home))
-        .route("/~projects", get(home))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
-        .route("/login", get(login_form).post(login))
-        .route("/signup", get(signup_form).post(signup))
+        .route("/login", post(login))
+        .route("/signup", post(signup))
         .route("/logout", post(logout))
-        .route("/projects/new", get(new_project_form).post(create_project))
-        .route("/projects/{name}", get(project_overview))
-        .route("/projects/{name}/~files", get(project_files))
-        .route("/projects/{name}/~files/{*path}", get(file_view))
-        .route("/projects/{name}/~blame/{*path}", get(blame_view))
-        .route("/projects/{name}/~commits", get(project_commits))
-        .route("/projects/{name}/~commits/{oid}", get(commit_view))
+        .route("/projects/new", post(create_project))
         .route("/projects/{name}/~edit", post(edit_file))
         .route("/projects/{name}/~branches/create", post(branch_create))
         .route("/projects/{name}/~branches/delete", post(branch_delete))
-        .route("/~pulls", get(pulls_global))
-        .route("/projects/{name}/~pulls", get(pulls_list).post(pull_create))
-        .route("/projects/{name}/~pulls/{number}", get(pull_detail))
+        .route("/projects/{name}/~pulls", post(pull_create))
         .route(
             "/projects/{name}/~pulls/{number}/comments",
             post(pull_comment),
@@ -9385,21 +11712,13 @@ fn router(state: AppState) -> Router {
             post(pull_discard),
         )
         .route("/projects/{name}/~pulls/{number}/reopen", post(pull_reopen))
-        .route(
-            "/projects/{name}/~code-comments",
-            get(code_comments).post(code_comment_create),
-        )
+        .route("/projects/{name}/~code-comments", post(code_comment_create))
         .route(
             "/projects/{name}/~code-comments/{id}/resolve",
             post(code_comment_resolve),
         )
-        .route("/~issues", get(issues_global))
         .route("/~saved-queries", post(saved_query_create))
-        .route(
-            "/projects/{name}/~issues",
-            get(issues_list).post(issue_create),
-        )
-        .route("/projects/{name}/~issues/{number}", get(issue_detail))
+        .route("/projects/{name}/~issues", post(issue_create))
         .route(
             "/projects/{name}/~issues/{number}/comments",
             post(issue_comment),
@@ -9409,45 +11728,30 @@ fn router(state: AppState) -> Router {
             post(issue_update),
         )
         .route("/projects/{name}/~issues/{number}/work", post(issue_work))
-        .route("/projects/{name}/~boards", get(boards_page))
-        .route(
-            "/projects/{name}/~iterations",
-            get(iterations_page).post(iteration_create),
-        )
-        .route(
-            "/projects/{name}/~service-desk",
-            get(service_desk_page).post(service_desk_create),
-        )
-        .route("/~builds", get(builds_global))
-        .route("/projects/{name}/~builds", get(builds_list).post(build_run))
-        .route("/projects/{name}/~builds/{id}", get(build_detail))
+        .route("/projects/{name}/~iterations", post(iteration_create))
+        .route("/projects/{name}/~service-desk", post(service_desk_create))
+        .route("/projects/{name}/~builds", post(build_run))
         .route("/projects/{name}/~builds/{id}/log", get(build_log))
         .route("/projects/{name}/~builds/{id}/cancel", post(build_cancel))
         .route("/projects/{name}/~builds/{job}/badge.svg", get(build_badge))
-        .route("/projects/{name}/~ci", get(ci_editor))
         .route("/projects/{name}/~ci/save", post(ci_save))
         .route("/agent/register", post(agent_register))
         .route("/agent/heartbeat", post(agent_heartbeat))
         .route("/agent/claim", post(agent_claim))
         .route("/agent/builds/{id}/archive", get(agent_archive))
         .route("/agent/builds/{id}/log", post(agent_submit_log))
-        .route("/~ai", get(ai_page))
         .route("/~ai/settings", post(ai_settings_save))
         .route("/~ai/chat", post(ai_chat))
         .route("/mcp", post(mcp_handler))
         .route("/api/projects", get(api_projects))
-        .route("/api/issues", get(api_issues).post(api_issue_create))
-        .route("/api/pulls", get(api_pulls))
+        .route("/api/issues", get(api_issues_list).post(api_issue_create))
+        .route("/api/pulls", get(api_pulls_list))
         .route("/api/builds", get(api_builds))
         .route("/api/builds/run", post(api_build_run))
         .route("/cluster/heartbeat", post(cluster_heartbeat))
-        .route("/~cluster", get(cluster_page))
-        .route("/projects/{name}/~storage", get(storage_page))
         .route("/projects/{name}/~storage/quota", post(storage_quota))
         .route("/projects/{name}/~storage/cleanup", post(storage_cleanup))
-        .route("/~dashboards", get(dashboards_page).post(dashboard_create))
-        .route("/~admin/audit", get(audit_page))
-        .route("/~admin/users", get(admin_users_page))
+        .route("/~dashboards", post(dashboard_create))
         .route(
             "/~admin/users/{id}/toggle-disabled",
             post(admin_user_toggle_disabled),
@@ -9458,10 +11762,7 @@ fn router(state: AppState) -> Router {
         )
         .route("/~admin/groups", post(admin_group_create))
         .route("/~admin/groups/{id}/members", post(admin_group_add_member))
-        .route(
-            "/projects/{name}/~settings/secrets",
-            get(secrets_page).post(secret_save),
-        )
+        .route("/projects/{name}/~settings/secrets", post(secret_save))
         .route(
             "/projects/{name}/~settings/secrets/delete",
             post(secret_delete),
@@ -9470,14 +11771,13 @@ fn router(state: AppState) -> Router {
             "/projects/{name}/~builds/{id}/reports/{filename}",
             get(report_download),
         )
-        .route("/~import", get(import_page).post(import_submit))
+        .route("/~import", post(import_submit))
         .route("/auth/oidc/login", get(oidc_login))
         .route("/auth/oidc/callback", get(oidc_callback))
         .route("/internal/push", post(internal_push))
-        .route("/~profile", get(profile_page))
         .route("/~profile/ssh-keys", post(ssh_key_add))
         .route("/~profile/ssh-keys/{id}/delete", post(ssh_key_delete))
-        .route("/login/2fa", get(login_2fa_form).post(login_2fa))
+        .route("/login/2fa", post(login_2fa))
         .route("/~profile/tokens", post(token_create))
         .route("/~profile/tokens/{id}/delete", post(token_delete))
         .route("/~profile/totp/setup", post(totp_setup))
@@ -9485,10 +11785,8 @@ fn router(state: AppState) -> Router {
         .route("/~profile/totp/disable", post(totp_disable))
         .route("/~profile/gpg", post(gpg_add))
         .route("/~profile/gpg/{id}/delete", post(gpg_delete))
-        .route("/~password-reset", get(reset_form))
         .route("/~password-reset/request", post(reset_request))
         .route("/~password-reset/consume", post(reset_consume))
-        .route("/~notifications", get(notifications_page))
         .route("/~notifications/read-all", post(notifications_read_all))
         .route("/~notifications/{id}/read", post(notification_read))
         .route("/projects/{name}/~watch", post(project_watch))
@@ -9503,27 +11801,21 @@ fn router(state: AppState) -> Router {
             "/projects/{name}/~pulls/{number}/reaction",
             post(pull_reaction),
         )
-        .route(
-            "/projects/{name}/~settings/webhooks",
-            get(webhooks_page).post(webhook_create),
-        )
+        .route("/projects/{name}/~settings/webhooks", post(webhook_create))
         .route(
             "/projects/{name}/~settings/webhooks/{id}/delete",
             post(webhook_delete),
         )
         .route(
             "/projects/{name}/~settings/protection",
-            get(protection_page).post(protection_create),
+            post(protection_create),
         )
         .route(
             "/projects/{name}/~settings/protection/{id}/delete",
             post(protection_delete),
         )
-        .route("/projects/{name}/~wiki", get(wiki_list).post(wiki_create))
-        .route(
-            "/projects/{name}/~wiki/{page}",
-            get(wiki_page).post(wiki_save),
-        )
+        .route("/projects/{name}/~wiki", post(wiki_create))
+        .route("/projects/{name}/~wiki/{page}", post(wiki_save))
         .route("/projects/{name}/~compare", get(compare_page))
         .route("/projects/{name}/~upload", post(upload_file))
         .route("/nuget/{name}/v3/index.json", get(nuget_index))
@@ -9558,34 +11850,163 @@ fn router(state: AppState) -> Router {
             get(gem_quick_spec),
         )
         .route("/gems/{name}/gems/{file}", get(gem_download))
-        .route("/~code-search/text", get(code_search_text))
-        .route("/~code-search/files", get(code_search_files))
-        .route("/~code-search/symbols", get(code_search_symbols))
-        .route("/projects/{name}/~stats", get(project_stats))
-        .route("/~command-palette", get(command_palette))
         .route("/api/palette", get(api_palette))
-        .route("/~workspaces", get(workspaces_global))
+        .route("/api/auth/signup", post(api_auth_signup))
+        .route("/api/auth/login", post(api_auth_login))
+        .route("/api/auth/2fa", post(api_auth_2fa))
+        .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/auth/me", get(api_auth_me))
+        .route("/api/projects", post(api_project_create))
+        .route("/api/projects/{name}", get(api_project_detail))
+        .route("/api/projects/{name}/tree", get(api_project_tree))
+        .route("/api/projects/{name}/file", get(api_project_file))
+        .route("/api/projects/{name}/blame", get(api_project_blame))
+        .route("/api/projects/{name}/commits", get(api_project_commits))
         .route(
-            "/projects/{name}/~workspaces",
-            get(workspaces_list).post(workspace_create),
+            "/api/projects/{name}/commits/{oid}",
+            get(api_project_commit),
         )
+        .route("/api/projects/{name}/compare", get(api_project_compare))
+        .route("/api/projects/{name}/stats", get(api_stats))
+        .route("/api/projects/{name}/spec", get(api_spec))
+        .route("/api/projects/{name}/packages", get(api_packages))
+        .route(
+            "/api/projects/{name}/iterations",
+            get(api_iterations).post(api_iteration_create),
+        )
+        .route("/api/projects/{name}/storage", get(api_storage))
+        .route(
+            "/api/projects/{name}/storage/quota",
+            post(api_storage_quota),
+        )
+        .route(
+            "/api/projects/{name}/storage/cleanup",
+            post(api_storage_cleanup),
+        )
+        .route(
+            "/api/projects/{name}/settings/protection",
+            get(api_protection).post(api_protection_create),
+        )
+        .route(
+            "/api/projects/{name}/settings/protection/{id}/delete",
+            post(api_protection_delete),
+        )
+        .route(
+            "/api/projects/{name}/settings/webhooks",
+            get(api_webhooks_list).post(api_webhook_create),
+        )
+        .route(
+            "/api/projects/{name}/settings/webhooks/{id}/delete",
+            post(api_webhook_delete),
+        )
+        .route(
+            "/api/projects/{name}/settings/secrets",
+            get(api_secrets_list).post(api_secret_save),
+        )
+        .route(
+            "/api/projects/{name}/settings/secrets/delete",
+            post(api_secret_delete),
+        )
+        .route(
+            "/api/projects/{name}/code-comments",
+            get(api_code_comments).post(api_code_comment_create),
+        )
+        .route(
+            "/api/projects/{name}/code-comments/{id}/resolve",
+            post(api_code_comment_resolve),
+        )
+        .route("/api/projects/{name}/wiki", get(api_wiki_list))
+        .route(
+            "/api/projects/{name}/wiki/{page}",
+            get(api_wiki_page).put(api_wiki_put),
+        )
+        .route(
+            "/api/projects/{name}/workspaces",
+            get(api_workspaces).post(api_workspace_create),
+        )
+        .route(
+            "/api/workspaces/{name}/{id}/{action}",
+            post(api_workspace_action),
+        )
+        .route("/api/issues/{name}/{number}", get(api_issue_detail))
+        .route(
+            "/api/issues/{name}/{number}/comments",
+            post(api_issue_comment),
+        )
+        .route("/api/issues/{name}/{number}/update", post(api_issue_update))
+        .route("/api/issues/{name}/{number}/work", post(api_issue_work))
+        .route(
+            "/api/issues/{name}/{number}/reaction",
+            post(api_issue_reaction),
+        )
+        .route("/api/issues/{name}/{number}/watch", post(api_issue_watch))
+        .route("/api/pulls/{name}/{number}", get(api_pull_detail))
+        .route(
+            "/api/pulls/{name}/{number}/comments",
+            post(api_pull_comment),
+        )
+        .route("/api/pulls/{name}/{number}/reviews", post(api_pull_review))
+        .route("/api/pulls/{name}/{number}/merge", post(api_pull_merge))
+        .route("/api/pulls/{name}/{number}/state", post(api_pull_state))
+        .route(
+            "/api/pulls/{name}/{number}/reaction",
+            post(api_pull_reaction),
+        )
+        .route("/api/pulls/{name}/{number}/watch", post(api_pull_watch))
+        .route("/api/builds/{id}", get(api_build_detail))
+        .route("/api/builds/{id}/cancel", post(api_build_cancel))
+        .route("/api/search/{mode}", get(api_search))
+        .route("/api/notifications", get(api_notifications))
+        .route(
+            "/api/notifications/read-all",
+            post(api_notifications_read_all),
+        )
+        .route("/api/notifications/{id}/read", post(api_notification_read))
+        .route("/api/profile", get(api_profile))
+        .route("/api/profile/tokens", post(api_token_create))
+        .route("/api/profile/tokens/{id}/delete", post(api_token_delete))
+        .route("/api/profile/ssh-keys", post(api_ssh_add))
+        .route("/api/profile/ssh-keys/{id}/delete", post(api_ssh_delete))
+        .route("/api/profile/gpg", post(api_gpg_add))
+        .route("/api/profile/gpg/{id}/delete", post(api_gpg_delete))
+        .route("/api/profile/totp/setup", post(api_totp_setup))
+        .route("/api/profile/totp/enable", post(api_totp_enable))
+        .route("/api/profile/totp/disable", post(api_totp_disable))
+        .route("/api/admin/users", get(api_admin_users))
+        .route(
+            "/api/admin/users/{id}/toggle-disabled",
+            post(api_admin_toggle_disabled),
+        )
+        .route(
+            "/api/admin/users/{id}/toggle-admin",
+            post(api_admin_toggle_admin),
+        )
+        .route("/api/admin/groups", get(api_groups).post(api_group_create))
+        .route("/api/admin/groups/{id}/members", post(api_group_add_member))
+        .route("/api/audit", get(api_audit))
+        .route("/api/cluster", get(api_cluster))
+        .route(
+            "/api/dashboards",
+            get(api_dashboards).post(api_dashboard_create),
+        )
+        .route(
+            "/api/ai/settings",
+            get(api_ai_settings).post(api_ai_settings_save),
+        )
+        .route("/api/ai/chat", post(api_ai_chat))
+        .route("/api/import", post(api_import))
+        .route("/projects/{name}/~workspaces", post(workspace_create))
         .route(
             "/projects/{name}/~workspaces/{id}/{action}",
             post(workspace_action),
         )
         .route(
-            "/projects/{name}/~workspaces/{id}/terminal",
-            get(workspace_terminal_page),
-        )
-        .route(
             "/projects/{name}/~workspaces/{id}/terminal/ws",
             get(workspace_terminal_ws),
         )
-        .route("/~packages", get(packs_global))
         .route("/~packages/npm/{name}", get(npm_index))
         .route("/~packages/maven/{name}/{*path}", any(maven_handler))
         .route("/~packages/pypi/{name}", get(pypi_index))
-        .route("/projects/{name}/~packages", get(packs_list))
         .route("/projects/{name}/~packages/form", post(pack_form))
         .route(
             "/projects/{name}/~packages/{filename}",
