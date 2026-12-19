@@ -225,14 +225,21 @@ async fn signup(State(s): State<AppState>, headers: HeaderMap, Form(f): Form<Cre
 
 async fn login_form(State(s): State<AppState>, headers: HeaderMap) -> Html<String> {
     let user = current_user(&s, &headers);
+    let sso_link = if oidc_configured() {
+        "<p><a href='/auth/oidc/login'>Sign in with SSO</a></p>"
+    } else {
+        ""
+    };
     Html(weld_web::page(
         "Sign in",
         user.as_ref().map(|u| u.name.as_str()),
-        "<div class='card'><h1>Sign in</h1><form method='post' action='/login'>\
+        &format!(
+            "<div class='card'><h1>Sign in</h1><form method='post' action='/login'>\
 <div class='row'><label>Name</label><input name='name' required></div>\
 <div class='row'><label>Password</label><input name='password' type='password' required></div>\
-<button>Sign in</button></form><p><a href='/signup'>Sign up</a> · <a href='/~password-reset'>Forgot password?</a></p>\
-<form method='post' action='/~password-reset/request'><div class='row'><label>Reset by email</label><input name='email' type='email' placeholder='you@example.com'></div><button class='ghost'>Email reset link</button></form></div>",
+<button>Sign in</button></form><p><a href='/signup'>Sign up</a> · <a href='/~password-reset'>Forgot password?</a></p>{sso_link}\
+<form method='post' action='/~password-reset/request'><div class='row'><label>Reset by email</label><input name='email' type='email' placeholder='you@example.com'></div><button class='ghost'>Email reset link</button></form></div>"
+        ),
     ))
 }
 
@@ -7275,14 +7282,320 @@ async fn import_submit(
     }
 }
 
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn oidc_configured() -> bool {
+    !std::env::var("WELD_OIDC_ISSUER")
+        .unwrap_or_default()
+        .is_empty()
+        && !std::env::var("WELD_OIDC_CLIENT_ID")
+            .unwrap_or_default()
+            .is_empty()
+}
+
+fn oidc_redirect_uri(headers: &HeaderMap) -> String {
+    if let Ok(u) = std::env::var("WELD_OIDC_REDIRECT_URI") {
+        if !u.is_empty() {
+            return u;
+        }
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost:6610");
+    format!("http://{host}/auth/oidc/callback")
+}
+
+fn oidc_discovery(issuer: &str) -> Result<serde_json::Value, String> {
+    let url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    );
+    ureq::get(&url)
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_json()
+        .map_err(|e| e.to_string())
+}
+
+async fn oidc_login(headers: HeaderMap) -> Response {
+    let issuer = std::env::var("WELD_OIDC_ISSUER").unwrap_or_default();
+    let client_id = std::env::var("WELD_OIDC_CLIENT_ID").unwrap_or_default();
+    if issuer.is_empty() || client_id.is_empty() {
+        return (StatusCode::NOT_FOUND, "SSO is not configured").into_response();
+    }
+    let issuer2 = issuer.clone();
+    let discovery = tokio::task::spawn_blocking(move || oidc_discovery(&issuer2)).await;
+    let auth_endpoint = match discovery {
+        Ok(Ok(v)) => v["authorization_endpoint"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        _ => return (StatusCode::BAD_GATEWAY, "OIDC discovery failed").into_response(),
+    };
+    let state_token = weld_auth::new_token();
+    let redirect_uri = oidc_redirect_uri(&headers);
+    let location = format!(
+        "{auth_endpoint}?client_id={}&response_type=code&scope={}&redirect_uri={}&state={}",
+        urlencode(&client_id),
+        urlencode("openid profile email"),
+        urlencode(&redirect_uri),
+        urlencode(&state_token)
+    );
+    (
+        StatusCode::SEE_OTHER,
+        [
+            (header::LOCATION, location),
+            (
+                header::SET_COOKIE,
+                format!("weld_oidc_state={state_token}; HttpOnly; Path=/; SameSite=Lax"),
+            ),
+        ],
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct OidcCallbackParam {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+fn oidc_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix(&format!("{name}=")) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn b64url_decode(s: &str) -> Option<Vec<u8>> {
+    b64_decode(&s.replace('-', "+").replace('_', "/"))
+}
+
+async fn oidc_callback(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<OidcCallbackParam>,
+) -> Response {
+    let issuer = std::env::var("WELD_OIDC_ISSUER").unwrap_or_default();
+    let client_id = std::env::var("WELD_OIDC_CLIENT_ID").unwrap_or_default();
+    let client_secret = std::env::var("WELD_OIDC_CLIENT_SECRET").unwrap_or_default();
+    if issuer.is_empty() || client_id.is_empty() {
+        return (StatusCode::NOT_FOUND, "SSO is not configured").into_response();
+    }
+    if qp.error.is_some() || qp.code.is_none() {
+        return err_page(&s, &headers, "SSO login failed or was cancelled.").into_response();
+    }
+    let expected_state = oidc_cookie(&headers, "weld_oidc_state");
+    if expected_state.is_none() || expected_state != qp.state {
+        return err_page(&s, &headers, "SSO state mismatch.").into_response();
+    }
+    let code = qp.code.clone().unwrap();
+    let redirect_uri = oidc_redirect_uri(&headers);
+    let (id_token, jwks) = {
+        let issuer2 = issuer.clone();
+        let client_id2 = client_id.clone();
+        let client_secret2 = client_secret.clone();
+        let redirect2 = redirect_uri.clone();
+        let exchanged =
+            tokio::task::spawn_blocking(move || -> Result<(String, serde_json::Value), String> {
+                let discovery = oidc_discovery(&issuer2)?;
+                let token_endpoint = discovery["token_endpoint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let jwks_uri = discovery["jwks_uri"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let resp: serde_json::Value = ureq::post(&token_endpoint)
+                    .send_form(&[
+                        ("grant_type", "authorization_code"),
+                        ("code", code.as_str()),
+                        ("redirect_uri", redirect2.as_str()),
+                        ("client_id", client_id2.as_str()),
+                        ("client_secret", client_secret2.as_str()),
+                    ])
+                    .map_err(|e| format!("token endpoint: {e}"))?
+                    .into_json()
+                    .map_err(|e| e.to_string())?;
+                let id_token = resp["id_token"]
+                    .as_str()
+                    .ok_or("no id_token in response")?
+                    .to_string();
+                let jwks: serde_json::Value = ureq::get(&jwks_uri)
+                    .call()
+                    .map_err(|e| e.to_string())?
+                    .into_json()
+                    .map_err(|e| e.to_string())?;
+                Ok((id_token, jwks))
+            })
+            .await;
+        match exchanged {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                return err_page(&s, &headers, &format!("SSO token exchange failed: {e}"))
+                    .into_response()
+            }
+            Err(e) => {
+                return err_page(&s, &headers, &format!("SSO worker failed: {e}")).into_response()
+            }
+        }
+    };
+    // Verify RS256 id_token against JWKS.
+    let claims = match verify_oidc_token(
+        &id_token,
+        &jwks,
+        &issuer,
+        &client_id,
+        s.db.lock().unwrap().now_unix(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return err_page(&s, &headers, &format!("SSO id_token invalid: {e}")).into_response()
+        }
+    };
+    let email = claims["email"].as_str().unwrap_or("").to_string();
+    if email.is_empty() {
+        return err_page(&s, &headers, "SSO claims missing email.").into_response();
+    }
+    let user = {
+        let db = s.db.lock().unwrap();
+        match db.user_by_email(&email) {
+            Ok(Some(u)) => u,
+            Ok(None) => {
+                let base_name = claims["preferred_username"]
+                    .as_str()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| email.split('@').next().unwrap_or("user").to_string());
+                let base_name: String = base_name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    .collect();
+                let base_name = if base_name.is_empty() {
+                    "user".to_string()
+                } else {
+                    base_name
+                };
+                let name = {
+                    let mut candidate = base_name.clone();
+                    let mut n = 1;
+                    while db.user_by_name(&candidate).ok().flatten().is_some() {
+                        n += 1;
+                        candidate = format!("{base_name}{n}");
+                    }
+                    candidate
+                };
+                let hash = weld_auth::hash_password(&weld_auth::new_token()).unwrap_or_default();
+                match db.create_user(&name, &email, &hash) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return err_page(
+                            &s,
+                            &headers,
+                            &format!("could not provision SSO user: {e}"),
+                        )
+                        .into_response()
+                    }
+                }
+            }
+            Err(e) => return err_page(&s, &headers, &e).into_response(),
+        }
+    };
+    let token = weld_auth::new_token();
+    let _ = s.db.lock().unwrap().create_session(&token, user.id);
+    session_redirect(&token, "/")
+}
+
+fn verify_oidc_token(
+    token: &str,
+    jwks: &serde_json::Value,
+    issuer: &str,
+    client_id: &str,
+    now_unix: i64,
+) -> Result<serde_json::Value, String> {
+    use rsa::pkcs1v15::VerifyingKey;
+    use rsa::signature::Verifier as _;
+    let mut parts = token.split('.');
+    let (header_b64, payload_b64, sig_b64) = (
+        parts.next().ok_or("bad jwt")?,
+        parts.next().ok_or("bad jwt")?,
+        parts.next().ok_or("bad jwt")?,
+    );
+    let header_bytes = b64url_decode(header_b64).ok_or("bad jwt header encoding")?;
+    let header: serde_json::Value =
+        serde_json::from_slice(&header_bytes).map_err(|e| e.to_string())?;
+    if header["alg"].as_str() != Some("RS256") {
+        return Err("unsupported alg (expected RS256)".into());
+    }
+    let kid = header["kid"].as_str().unwrap_or_default();
+    let keys = jwks["keys"].as_array().ok_or("jwks missing keys")?;
+    let jwk = keys
+        .iter()
+        .find(|k| k["kid"].as_str().unwrap_or_default() == kid && k["kty"].as_str() == Some("RSA"))
+        .ok_or("signing key not found in JWKS")?;
+    let n_bytes =
+        b64url_decode(jwk["n"].as_str().ok_or("jwk missing n")?).ok_or("bad n encoding")?;
+    let e_bytes =
+        b64url_decode(jwk["e"].as_str().ok_or("jwk missing e")?).ok_or("bad e encoding")?;
+    let pubkey = rsa::RsaPublicKey::new(
+        rsa::BigUint::from_bytes_be(&n_bytes),
+        rsa::BigUint::from_bytes_be(&e_bytes),
+    )
+    .map_err(|e| e.to_string())?;
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    let sig_bytes = b64url_decode(sig_b64).ok_or("bad signature encoding")?;
+    let signature =
+        rsa::pkcs1v15::Signature::try_from(sig_bytes.as_slice()).map_err(|e| e.to_string())?;
+    let verifying_key = VerifyingKey::<sha2::Sha256>::new(pubkey);
+    verifying_key
+        .verify(signing_input.as_bytes(), &signature)
+        .map_err(|e| format!("signature verification failed: {e}"))?;
+    let payload_bytes = b64url_decode(payload_b64).ok_or("bad payload encoding")?;
+    let claims: serde_json::Value =
+        serde_json::from_slice(&payload_bytes).map_err(|e| e.to_string())?;
+    if claims["iss"].as_str() != Some(issuer) {
+        return Err("issuer mismatch".into());
+    }
+    let aud_ok = match &claims["aud"] {
+        serde_json::Value::String(a) => a == client_id,
+        serde_json::Value::Array(a) => a.iter().any(|v| v.as_str() == Some(client_id)),
+        _ => false,
+    };
+    if !aud_ok {
+        return Err("audience mismatch".into());
+    }
+    let exp = claims["exp"].as_i64().unwrap_or(0);
+    if exp > 0 && now_unix > exp {
+        return Err("token expired".into());
+    }
+    Ok(claims)
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
             b'a'..=b'z' => Some((c - b'a' + 26) as u32),
             b'0'..=b'9' => Some((c - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
             _ => None,
         }
     }
@@ -7925,6 +8238,8 @@ fn router(state: AppState) -> Router {
             get(report_download),
         )
         .route("/~import", get(import_page).post(import_submit))
+        .route("/auth/oidc/login", get(oidc_login))
+        .route("/auth/oidc/callback", get(oidc_callback))
         .route("/internal/push", post(internal_push))
         .route("/~profile", get(profile_page))
         .route("/~profile/ssh-keys", post(ssh_key_add))

@@ -31,6 +31,7 @@ ammonia = "4"
 sha1 = "0.10"
 flate2 = "1"
 aes-gcm = "0.10"
+rsa = { version = "0.9", features = ["sha2"] }
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
 chrono = "0.4"
 md-5 = "0.10"
