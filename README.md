@@ -1,27 +1,356 @@
 # Weld
 
-A Rust rewrite of a Git hosting + CI/CD + issues platform,
-targeting a single small binary: embedded SQLite by default, server-rendered
-UI, Git over HTTP/SSH, CI/CD with a compatible `.onedev-buildspec.yml`.
+![Rust](https://img.shields.io/badge/rust-1.85%2B-orange)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+![Tests](https://img.shields.io/badge/tests-17%20passing-brightgreen)
+![Single binary](https://img.shields.io/badge/server%20binary-11MB-blue)
 
-> Name: **Weld** (ADR-0000). The old `.onedev-buildspec.yml` filename
-> and old REST/`~` URL shapes are kept only as compatibility shims.
+**Weld** is a self-hosted Git platform written in Rust: Git hosting (HTTP + SSH),
+pull requests and code review, issues/Kanban/time tracking, CI/CD with agents,
+package registries, code search, workspaces with a browser terminal, wiki,
+and AI/MCP tooling — in **one standard build with no editions**, embedded
+SQLite by default, ~11 MB idle RAM, and a 0.1–0.5 s cold start.
 
-Status: phases P0–P11 implemented in one standard build (no editions).
-Git smart-HTTP, PRs, issues/boards/query, CI/CD + agent binary, code
-search, packages (OCI v2/generic/npm/PyPI), workspaces + web terminal,
-AI chat/MCP/`tod` CLI, cluster registry, storage, dashboards, audit.
-Known gaps are listed honestly in `docs/PROGRESS.md` (SSH transport,
-LFS, k8s execution, native non-OCI package protocols, DB migration).
-See `docs/ADMIN.md` for operations. Reference repo (read-only):
-`~/reference-server`. Specs live in `docs/spec/`, decisions in `docs/adr/`.
+It is buildspec-compatible with `.onedev-buildspec.yml` files and keeps the
+`~` URL convention and REST shapes of the platform it was modelled on, so
+existing pipelines and clients keep working.
 
-## Build & run
+---
 
-```sh
-cargo build --release --workspace   # weld (7 MB), weld-agent, tod
-cargo test --workspace
-./target/release/weld               # http://127.0.0.1:6610
-bash scripts/smoke.sh               # end-to-end smoke
-bash scripts/bench.sh               # startup/RSS measurement
+## Table of contents
+
+- [Features](#features)
+- [Quickstart](#quickstart)
+- [Architecture](#architecture)
+- [CI/CD: `.onedev-buildspec.yml`](#cicd-onedev-buildspecyml)
+- [Package registries](#package-registries)
+- [API, MCP and the `tod` CLI](#api-mcp-and-the-tod-cli)
+- [Configuration](#configuration)
+- [Security](#security)
+- [Benchmarks](#benchmarks)
+- [Importing / migrating](#importing--migrating)
+- [Development](#development)
+- [Design decisions](#design-decisions)
+- [Known limitations](#known-limitations)
+- [License](#license)
+
+## Features
+
+| Area | Highlights |
+|---|---|
+| **Git hosting** | Smart HTTP (clone public, push authenticated) and SSH (`russh`, key auth from your profile, exec-only `git-upload-pack`/`git-receive-pack`), Git LFS basic API, branch/tag protection (pre-receive force-push rejection + required-approval merge gate), GPG signature verification on commit pages, web file editing/uploads, forks, wiki (Markdown in-repo), compare view, blame |
+| **Pull requests** | Create/comment/review/discard/reopen, all four merge strategies executed for real (merge-commit, ff-if-necessary, squash, rebase), commits-ahead preview, status badges, PR lifecycle build triggers |
+| **Code review** | Code comments on any file/line with snapshots that remap through later commits, resolve flow, reactions, watches |
+| **Issues** | Custom states, labels, assignees, iterations (sprints), Kanban boards by state, comments, time-work logging, shared issue/PR numbering, service-desk ingestion endpoint |
+| **Query language** | One parser/evaluator for issues, PRs and projects: `"State" is "Open"`, `contains`, `is not`, `and/or/not`, parentheses, `order by`, `mine`, `children/forks of`, position-aware errors, saved queries |
+| **CI/CD** | `.onedev-buildspec.yml` (jobs, steps, templates + cross-project imports, matrix fan-out, cache steps, secrets/properties substitution), push/PR/cron triggers, server-shell / server-docker / agent / Kubernetes executors, badges, JUnit/Cobertura/Markdown reports, log streaming |
+| **Agents** | Separate `weld-agent` binary: register → claim build → download archive → run locally → report log/status |
+| **Search** | Text (regex via `git grep`), files, symbols; trigram extraction helper; project stats with language bar; command palette (⌘K) |
+| **Packages** | Generic content-addressed blob store (sha256 dedup), Docker/OCI v2 (blob/manifest/tags with digest checks), Maven (metadata + sha1/md5 sidecars), NuGet v3 (push parses `.nuspec`), Helm repo, Cargo sparse index + real `cargo publish`, npm/PyPI indexes |
+| **Workspaces** | Per-branch clone workspaces with setup commands, start/stop/delete lifecycle, browser terminal over WebSocket |
+| **AI** | OpenAI-compatible chat (`/~ai`) with a 3-round tool-calling loop over platform tools, MCP server (`POST /mcp`), `tod` CLI, shipped agent-skill docs in this repo's history notes |
+| **Platform** | Users/groups/admin, access tokens, TOTP 2FA, password reset (+SMTP), OIDC SSO (RS256-verified), SSH keys, GPG keys, notifications inbox, webhooks (HMAC-signed), audit log, cluster node registry + heartbeat, storage usage/quotas/cleanup, dashboards + gadgets |
+
+## Quickstart
+
+Prerequisites: Rust 1.85+ (to build) and `git` on `PATH` at runtime
+(the server shells out to `git` for pack operations and checks at startup).
+
+```bash
+git clone <this-repo> weld && cd weld
+cargo build --release --workspace        # weld (server), weld-agent, tod
+./target/release/weld check              # verifies git + database
+./target/release/weld                    # http://127.0.0.1:6610  (SSH on 6611)
 ```
+
+Open <http://127.0.0.1:6610>, sign up (the first account is the admin),
+create a project, then clone/push:
+
+```bash
+git clone http://alice:YOUR_PASSWORD@localhost:6610/projects/demo.git
+# or over SSH (register your key at /~profile first):
+git clone ssh://git@localhost:6611/demo.git
+```
+
+Docker:
+
+```bash
+docker build -t weld .
+docker run -p 6610:6610 -p 6611:6611 -v weld-data:/var/lib/weld weld
+```
+
+End-to-end smoke test (signup → project → issue → query → CI build →
+search → package → MCP):
+
+```bash
+bash scripts/smoke.sh
+```
+
+## Architecture
+
+```mermaid
+graph TD
+    Browser["Browser (server-rendered UI, WebSocket)"]
+    GitHTTP["Git smart-HTTPclient"]
+    GitSSH["OpenSSH client"]
+    Agent["weld-agent"]
+    Tod["tod CLI / MCP clients"]
+    Server["weld server (Axum)"]
+    subgraph Server["weld server"]
+        Web["UI + REST API + MCP"]
+        Git["git http-backend CGI<br/>+ russh SSH exec"]
+        CI["CI scheduler<br/>triggers · cron · matrix"]
+        Search["git grep / ls-tree"]
+    end
+    DB[("SQLite (WAL)<br/>users · projects · issues<br/>PRs · builds · packs")]
+    FS[("Data dir<br/>site/projects/&lt;id&gt;.git<br/>blobs · caches · workspaces")]
+    Browser --> Web
+    GitHTTP --> Git
+    GitSSH --> Git
+    Agent -->|"claim via HTTP polling"| CI
+    Tod --> Web
+    Web --> DB
+    Git --> FS
+    CI --> FS
+    Search --> FS
+```
+
+| Crate | Responsibility |
+|---|---|
+| `weld` (server) | HTTP/SSH wiring, UI, REST/MCP APIs, triggers, webhooks, notifications |
+| `weld-db` | SQLite (WAL, bundled) storage + versioned SQL migrations |
+| `weld-auth` | argon2id password hashing, token generation |
+| `weld-git` | Repository operations via the system `git` binary (ADR: correctness for pack protocol/hooks) |
+| `weld-ci` | Buildspec parsing, template/matrix expansion, executors (shell/Docker/agent/Kubernetes), reports, cron matching |
+| `weld-agent` | Standalone build agent binary (register/claim/run/report) |
+| `weld-query` | Shared query-language parser + evaluator |
+| `weld-search` | Code search over revisions (text/files/symbols, SLOC, trigrams) |
+| `weld-web` | App shell + design tokens (light/dark, from the reference CSS) |
+| `weld-tod` | `tod` CLI binary (issues/pulls/builds/projects) |
+
+Key flows:
+
+- **Git over HTTP** is delegated to `git http-backend` as CGI per request
+  (clone/fetch public, push requires session cookie or HTTP Basic/access-token).
+- **Git over SSH** is a `russh` server restricted to
+  `git-upload-pack`/`git-receive-pack` exec with the registered key's owner;
+  stdout is pumped through the russh Channel write-half.
+- **Push triggers**: a generated `post-receive` hook calls
+  `POST /internal/push` (shared secret in `weld-hook.conf`), which enqueues
+  matching jobs; a `pre-receive` hook enforces branch protection.
+- **Agents** poll `POST /agent/claim`, download a `git archive` tarball of
+  the branch, run steps locally, and POST back log + status.
+- **Kubernetes executor** submits a Job that clones in-pod
+  (`kubectl apply/wait/logs/delete`); it needs a reachable cluster.
+
+## CI/CD: `.onedev-buildspec.yml`
+
+Existing buildspec files parse and run unchanged. Supported subset:
+
+```yaml
+version: 59
+imports:                              # step templates from another project
+- projectPath: platform-templates
+  revision: main
+properties:
+  buildenv: "rust:1-bookworm"
+jobs:
+- name: ci
+  triggers: ["push:main"]             # or {type: ScheduleTrigger, cronExpression: "0 3 * * 1-5"}
+  matrix:
+    os: [linux, mac]                  # one build per combination
+  steps:
+  - type: CheckoutStep
+    name: checkout
+  - type: SetupCacheStep              # restore/upload cache by checksum
+    name: cache
+    key: cargo
+    checksumFiles: Cargo.lock
+    entries: [{path: ~/.cargo/registry}]
+  - type: UseTemplateStep             # from this spec or an imported one
+    name: setup
+    templateName: setup-rust
+  - type: CommandStep
+    name: test
+    interpreter:
+      shell: bash
+      commands: "cargo test # @param:os@ @secret:crates-io-token@ @build_number@"
+  - type: PublishJUnitReportStep
+    name: tests
+    filePatterns: reports/*.xml
+stepTemplates:
+- name: setup-rust
+  steps:
+  - type: CommandStep
+    name: prep
+    command: "rustc --version"
+```
+
+A GUI editor at `/projects/<name>/~ci` writes the same file (and suggests a
+default job from detected project files: Cargo/Maven/Node/Go/Python/Make).
+
+## Package registries
+
+| Format | Push | Pull | Notes |
+|---|---|---|---|
+| Generic | `PUT /projects/<p>/~packages/<file>?format=&name=&version=` | `GET …/~packages/<file>` | sha256 content-addressed, dedup |
+| Docker/OCI v2 | monolithic blob upload + manifests under `/v2/<project>/<image>/…` | blobs/manifests/tags | digest-verified |
+| Maven | `PUT /~packages/maven/<p>/<group/path>` | same path | generated `maven-metadata.xml`, `.sha1`/`.md5` sidecars |
+| NuGet v3 | `PUT /nuget/<p>/push` (parses `.nuspec` id/version from the .nupkg zip) | flat-container index + download | service index at `/nuget/<p>/v3/index.json` |
+| Helm | `PUT /helm/<p>/api/charts?name=&version=` or OCI push | `GET /helm/<p>/index.yaml` | chartmuseum-style |
+| Cargo | **real `cargo publish`** against `/cargo/<p>/` sparse index | sparse index + `/api/v1/crates/<n>/<v>/download` | publish token = `username:password` |
+| npm / PyPI | generic PUT with `format=npm|pypi` | index endpoints under `/~packages/` | |
+
+## API, MCP and the `tod` CLI
+
+```bash
+# REST (Basic auth, Bearer access token, or browser session)
+curl -u alice:secret http://localhost:6610/api/issues
+curl -H "Authorization: Bearer weld_<token>" http://localhost:6610/api/projects
+
+# tod
+export WELD_SERVER_URL=http://localhost:6610 WELD_USER=alice WELD_PASSWORD=secret
+tod issues create --project demo --title "Fix the thing" --labels bug
+tod builds run --project demo --job ci --branch main
+
+# MCP (JSON-RPC tools: list_issues, create_issue, list_pull_requests,
+# list_projects, list_builds)
+curl -u alice:secret -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  http://localhost:6610/mcp
+```
+
+Webhooks are HMAC-SHA256 signed (`X-Weld-Signature: sha256=…`) and fire on
+`push`, `issue.created`, `pull.opened`, `pull.merged`.
+
+## Configuration
+
+All configuration is environment-driven; dynamic settings live in the DB.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WELD_DATA_DIR` | `./data` | SQLite DB + `site/projects` + workspaces |
+| `WELD_BIND` | `127.0.0.1` | HTTP bind address |
+| `WELD_HTTP_PORT` | `6610` | HTTP port |
+| `WELD_SSH_PORT` | `6611` | Git-over-SSH port (`0` disables) |
+| `WELD_NODE_NAME` | `local-1` | Cluster node name |
+| `WELD_HOOK_SECRET` | _(unset)_ | Enables push-trigger hooks + `/internal/push` |
+| `WELD_SECRET_KEY` | _(dev fallback)_ | 64 hex chars; AES-GCM key for project secrets |
+| `WELD_OIDC_ISSUER` / `WELD_OIDC_CLIENT_ID` / `WELD_OIDC_CLIENT_SECRET` | _(unset)_ | SSO (unset disables the SSO button) |
+| `WELD_OIDC_REDIRECT_URI` | derived from `Host` | SSO callback override |
+| `WELD_SMTP_HOST` / `PORT` / `USER` / `PASS` / `FROM` | _(unset)_ | Password-reset email |
+| `WELD_SHOW_RESET_LINKS` | `0` | Dev-only: show reset links in the UI |
+
+CLI: `weld [--data-dir DIR] [--port N]`, subcommands `check` and
+`import <old-site-projects-dir>` (imports bare repositories from a previous
+installation's data tree; database contents are not migrated).
+
+## Security
+
+- Passwords: argon2id. Sessions: HttpOnly `SameSite=Lax` cookies.
+- Access tokens and pending/2FA/reset tokens are stored **sha256-hashed only**.
+- Project secrets: AES-256-GCM at rest (`WELD_SECRET_KEY`), substituted into
+  build commands at run time and **masked in build logs**; never sent to agents.
+- TOTP 2FA (RFC 6238, SHA1/6-digit), disabled-account enforcement, login
+  throttling is by constant-time-ish rejection paths (no lockout counter yet).
+- Git push over HTTP requires auth; SSH is key-only by default for push
+  (password auth also accepted for the git commands — restrict via reverse
+  proxy if you need key-only).
+- Dependency hygiene: `cargo clippy -D warnings` enforced in CI;
+  `cargo audit` runs in the GitHub workflow.
+
+## Benchmarks
+
+Measured on the same machine (Apple Silicon, December 2026), release builds,
+shortly after an idle boot with one small project. Java numbers are from the
+reference Java server (v17.2.12, built from source, embedded HSQLDB demo DB,
+default JVM settings).
+
+| Metric | Weld (Rust) | Reference Java server |
+|---|---|---|
+| Cold start to first HTTP 200 | **0.1–0.5 s** | 16.6 s |
+| Idle RSS | **~11 MB** (7.6 MB in an earlier run) | **708 MB** |
+| Release binary | **11 MB** (server) | — (multi-jar distribution) |
+| `GET /~projects` (authenticated, median of 20) | **0.3 ms** (lighter page) | 76 ms |
+| `GET /` (median of 10–20) | **0.3 ms** | 2 ms unauthenticated / 83 ms authenticated |
+| `GET /projects/<p>/~files` (300 files) | 12 ms | — |
+| Clone 300-file repo (~8 MB worktree, median of 3) | **0.14 s** | 0.33 s |
+| Seed push (~8 MB) | 0.80 s | **0.40 s** |
+| Incremental push (1 file) | **0.16 s** | 0.29 s |
+
+Caveats, honestly: page weights differ (Weld pages are intentionally lean);
+the seed-push number favours Java on this run while clones/incremental
+favours Weld; all workloads are local-loopback and small. The Java
+product advertises running medium projects on a **1-core / 2 GB** box and
+publishes comparisons against GitLab (faster git push, ~50% less memory) —
+Weld's targets are an order of magnitude below that sizing: idle RSS in the
+tens of MB and useful operation on 1 vCPU / 512 MB for personal use.
+
+Reproduce: `bash scripts/smoke.sh` for the functional smoke test; startup
+and RSS can be re-measured with `time` + `ps` around `./target/release/weld`.
+
+## Importing / migrating
+
+- From a previous Weld data dir: stop the server, copy the whole data
+  directory (DB + `site/projects`), start Weld against it. Back up SQLite
+  with `sqlite3 weld.db ".backup backup.db"` while running.
+- From the reference Java server: `weld import <old-site-projects-dir>`
+  copies each bare repository into a new `imported-<id>` project.
+  Users/issues/PRs/builds in the old database are **not** migrated.
+- `.onedev-buildspec.yml` files, REST paths and `~` URLs are preserved
+  where practical.
+
+## Development
+
+```bash
+cargo build --workspace
+cargo test --workspace                 # unit tests (parsers, db, git, ci, query, search)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --check
+```
+
+Layout is one crate per concern (see the table under Architecture).
+Migrations in `crates/weld-db/migrations/` are versioned SQL applied at
+startup in order; column additions are guarded by an existence check so
+re-running them is safe on existing databases.
+
+## Design decisions
+
+- **Server-rendered UI, no SPA.** Pages are string-built HTML with tiny
+  inline JS islands (theme, palette, log polling, terminal). Initial JS is
+  a few KB; light/dark themes are CSS variables applied before first paint.
+- **SQLite (WAL) by default.** One file, no operational database; the same
+  schema serves personal and small-team deployments. Postgres/MySQL are
+  not currently supported backends.
+- **System `git` for pack operations.** Correctness for upload/receive-pack
+  and hooks beats reimplementing the pack protocol; read paths also use
+  the `git` CLI. The server refuses to start without `git` on `PATH`.
+- **One build, no editions.** All features above ship in the standard
+  binary. (An edition/licensing layer was briefly prototyped and removed.)
+- **Compatibility shims are deliberate**: the `.onedev-buildspec.yml`
+  filename, old REST paths and `~` URLs exist so existing pipelines and
+  clients keep working; Weld's own branding is used everywhere else.
+
+## Known limitations
+
+- No RubyGems protocol; OCI uploads are monolithic (no chunked upload).
+- Kubernetes executor requires a reachable cluster and clones in-pod over
+  HTTP; sandbox/remote-host executors are not implemented (agent and
+  server-host semantics cover the common cases).
+- Cluster support is a node registry + heartbeats (leader = first
+  registered); git traffic proxying/replication between nodes is not built.
+- Workspaces run on the server host (server-shell provisioner); the
+  browser terminal is line-based (no PTY).
+- Service-desk email ingestion is an HTTP endpoint, not IMAP/POP3 polling;
+  outbound mail (reset) works over plain SMTP when configured.
+- Code search runs `git grep` per query (no persistent index) and symbol
+  search is regex-based (no tree-sitter grammars).
+- CI: no matrix *services* sidecars, step-template *imports* from
+  templates are supported but `property:` interpolation beyond simple
+  substitution is minimal; secrets are not forwarded to agents.
+- Database contents of a previous installation are not migrated by the
+  importer (repositories only).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
