@@ -190,6 +190,52 @@ tbody tr:hover{background:color-mix(in srgb,var(--dh-fg) 3.5%,transparent)}
 .board-card:hover{transform:translateY(-1px);box-shadow:0 4px 12px rgb(0 0 0/.09)}
 .board-card select,.board-card button{min-height:30px;font-size:12.5px}
 
+/* Logo (weld seam + spark) */
+.logo-mark svg{display:block}
+.logo-text{transition:opacity 150ms var(--ease)}
+body.sidebar-collapsed .sidebar{width:68px}
+body.sidebar-collapsed .sidebar .lbl,body.sidebar-collapsed .nav-group,body.sidebar-collapsed .sidebar-foot,body.sidebar-collapsed .logo-text{display:none}
+body.sidebar-collapsed .main,body.sidebar-collapsed .topbar{margin-left:68px}
+body.sidebar-collapsed .sidebar-brand{justify-content:center;padding:0 8px}
+body.sidebar-collapsed .sidebar a.nav{justify-content:center;padding:0}
+#sider-toggle{margin-left:auto;width:26px;height:26px;font-size:13px;color:var(--dh-faint)}
+body.sidebar-collapsed #sider-toggle{margin-left:0}
+
+/* Dropdown menu */
+.menu-wrap{position:relative;display:inline-flex}
+.menu{position:absolute;right:0;top:calc(100% + 8px);min-width:210px;background:var(--dh-raised);border:1px solid var(--dh-edge);border-radius:14px;padding:6px;box-shadow:0 12px 32px rgb(0 0 0/.14),0 2px 6px rgb(0 0 0/.08);display:none;z-index:80}
+.menu.open{display:block}
+.menu a,.menu button.menu-item{display:flex;align-items:center;width:100%;padding:8px 10px;border-radius:8px;color:var(--dh-fg);background:none;border:0;box-shadow:none;font-size:14px;font-weight:400;justify-content:flex-start;min-height:0}
+.menu a:hover,.menu button.menu-item:hover{background:var(--dh-well)}
+.avatar-btn{display:inline-flex;align-items:center;gap:8px;background:none;border:0;box-shadow:none;color:var(--dh-fg);font-weight:500;cursor:pointer;padding:4px 6px;border-radius:10px}
+.avatar-btn:hover{background:color-mix(in srgb,var(--dh-fg) 6%,transparent)}
+
+/* Command palette modal */
+.pal-overlay{position:fixed;inset:0;background:rgb(0 0 0/.32);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);z-index:100;display:none;align-items:flex-start;justify-content:center;padding:11vh 16px 16px}
+.pal-overlay.open{display:flex}
+.pal-card{width:min(640px,100%);background:var(--dh-raised);border:1px solid var(--dh-edge);border-radius:16px;box-shadow:0 24px 64px rgb(0 0 0/.28);overflow:hidden;animation:pal-in 160ms var(--ease)}
+@keyframes pal-in{from{opacity:0;transform:translateY(-6px) scale(.985)}to{opacity:1;transform:none}}
+.pal-input-row{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--dh-edge)}
+.pal-input-row input{background:transparent;border:0;box-shadow:none!important;font-size:16px;padding:2px 0}
+.pal-input-row input:focus{background:transparent}
+.pal-results{max-height:52vh;overflow-y:auto;padding:8px}
+.pal-group{font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--dh-faint);padding:10px 10px 4px}
+.pal-item{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;cursor:pointer;color:var(--dh-fg)}
+.pal-item .hint{margin-left:auto;color:var(--dh-faint);font-size:12px}
+.pal-item.sel{background:var(--dh-accent);color:var(--dh-on-accent)}
+.pal-item.sel .hint{color:color-mix(in srgb,var(--dh-on-accent) 75%,transparent)}
+.pal-foot{display:flex;gap:16px;padding:10px 16px;border-top:1px solid var(--dh-edge);color:var(--dh-faint);font-size:12px}
+.pal-empty{padding:22px;text-align:center;color:var(--dh-muted)}
+
+/* Toast */
+.toast{position:fixed;right:20px;bottom:20px;z-index:120;background:var(--dh-fg);color:var(--dh-bg);padding:12px 16px;border-radius:12px;box-shadow:0 12px 32px rgb(0 0 0/.28);font-size:14px;font-weight:500;animation:toast-in 200ms var(--ease);max-width:min(420px,90vw)}
+@keyframes toast-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+
+/* Tabs */
+.dh-tabs{display:inline-flex;background:var(--dh-well);border-radius:999px;padding:2px;gap:2px;margin-bottom:14px}
+.dh-tabs button{border:0;background:transparent;color:var(--dh-muted);font:inherit;font-size:13px;font-weight:500;padding:5px 14px;border-radius:999px;cursor:pointer;box-shadow:none;min-height:0}
+.dh-tabs button[aria-selected="true"]{background:var(--dh-raised);color:var(--dh-fg);box-shadow:0 1px 3px rgb(0 0 0/.14),0 0 0 1px var(--dh-edge)}
+
 @media (prefers-reduced-motion: reduce){
   *,*::before,*::after{transition:none!important;animation:none!important}
 }
@@ -203,13 +249,77 @@ tbody tr:hover{background:color-mix(in srgb,var(--dh-fg) 3.5%,transparent)}
 
 const THEME_SCRIPT: &str = r#"<script>try{var m=document.cookie.match(/colorMode=(light|dark|auto)/);var mode=(m&&m[1]!=='auto')?m[1]:(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');if(mode==='dark'){document.documentElement.classList.add('dark-mode');document.body.classList.add('dark-mode');}}catch(e){}</script>"#;
 
+/// Weld mark: a weld seam joining two plates with a spark burst.
+const LOGO_SVG: &str = r##"<svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="wg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0a84ff"/><stop offset="1" stop-color="#5e5ce6"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#wg)"/><path d="M5 21 L12.5 13.5 L19 20 L27 12" stroke="#fff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 3.5 L17.3 8 L21.8 9.3 L17.3 10.6 L16 15.1 L14.7 10.6 L10.2 9.3 L14.7 8 Z" fill="#ffd60a"/></svg>"##;
+
+const FAVICON: &str = r##"<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230071e3'/%3E%3Cpath d='M5 21 L12.5 13.5 L19 20 L27 12' stroke='white' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M16 3.5 L17.3 8 L21.8 9.3 L17.3 10.6 L16 15.1 L14.7 10.6 L10.2 9.3 L14.7 8 Z' fill='%23ffd60a'/%3E%3C/svg%3E">"##;
+
+const PALETTE_HTML: &str = r#"
+<div class='pal-overlay' id='palette' role='dialog' aria-modal='true' aria-label='Command palette'>
+  <div class='pal-card'>
+    <div class='pal-input-row'><span style='color:var(--dh-faint)'>⌕</span><input id='pal-input' type='text' placeholder='Type a command or search…' autocomplete='off'><kbd class='keychip'>esc</kbd></div>
+    <div class='pal-results' id='pal-results'></div>
+    <div class='pal-foot'><span>↑↓ navigate</span><span>↵ open</span><span>esc close</span></div>
+  </div>
+</div>"#;
+
+const PALETTE_JS: &str = r#"<script>
+(function(){
+var overlay=document.getElementById('palette'), input=document.getElementById('pal-input'), box=document.getElementById('pal-results');
+if(!overlay||!input) return;
+var items=[], sel=0, timer=null;
+function render(){
+  var html='', gi=0;
+  items.forEach(function(it,i){
+    if(i===0 || items[i-1].group!==it.group){ html+="<div class='pal-group'>"+it.group+"</div>"; }
+    html+="<div class='pal-item"+(i===sel?" sel":"")+"' data-i='"+i+"'><span>"+it.icon+"</span><span>"+it.title+"</span>"+(it.hint?"<span class='hint'>"+it.hint+"</span>":"")+"</div>";
+  });
+  box.innerHTML = items.length ? html : "<div class='pal-empty'>No results</div>";
+  box.querySelectorAll('.pal-item').forEach(function(el){ el.addEventListener('click',function(){ go(+el.dataset.i); }); });
+}
+function go(i){ var it=items[i]; if(it) location.href=it.url; }
+function load(q){
+  fetch('/api/palette?q='+encodeURIComponent(q), {credentials:'same-origin'})
+    .then(function(r){ return r.ok ? r.json() : {groups:[]}; })
+    .then(function(data){
+      items=[]; sel=0;
+      (data.groups||[]).forEach(function(g){ (g.items||[]).forEach(function(it){ items.push({group:g.label, title:it.title, url:it.url, hint:it.hint||'', icon:it.icon||'•'}); }); });
+      render();
+    }).catch(function(){ items=[]; render(); });
+}
+window.palOpen=function(){ overlay.classList.add('open'); input.value=''; load(''); setTimeout(function(){ input.focus(); },30); };
+window.palClose=function(){ overlay.classList.remove('open'); };
+input.addEventListener('input',function(){ clearTimeout(timer); timer=setTimeout(function(){ load(input.value.trim()); },120); });
+input.addEventListener('keydown',function(e){
+  if(e.key==='ArrowDown'){ e.preventDefault(); if(items.length){ sel=(sel+1)%items.length; render(); } }
+  else if(e.key==='ArrowUp'){ e.preventDefault(); if(items.length){ sel=(sel-1+items.length)%items.length; render(); } }
+  else if(e.key==='Enter'){ e.preventDefault(); go(sel); }
+  else if(e.key==='Escape'){ palClose(); }
+});
+overlay.addEventListener('click',function(e){ if(e.target===overlay) palClose(); });
+document.querySelectorAll('.search-pill').forEach(function(a){ a.addEventListener('click',function(e){ e.preventDefault(); palOpen(); }); });
+})();
+</script>"#;
+
+const TOAST_JS: &str = r#"<script>
+(function(){
+  var m=document.cookie.match(/weld_flash=([^;]+)/);
+  if(!m) return;
+  var msg=decodeURIComponent(m[1].replace(/\+/g,' '));
+  document.cookie='weld_flash=; path=/; max-age=0';
+  if(!msg) return;
+  var t=document.createElement('div'); t.className='toast'; t.textContent=msg;
+  document.body.appendChild(t);
+  setTimeout(function(){ t.remove(); }, 4200);
+})();
+</script>"#;
+
 fn account_html(user: Option<&str>) -> String {
     match user {
         Some(name) => {
             let initial = name.chars().next().unwrap_or('?').to_ascii_uppercase();
             format!(
-                "<span class='avatar' title='{}'>{}</span><span>{}</span><form method='post' action='/logout' style='display:inline'><button class='ghost'>Sign out</button></form>",
-                esc(name),
+                "<span class='menu-wrap'><button type='button' class='avatar-btn' id='user-menu-btn' aria-haspopup='true'><span class='avatar'>{}</span><span>{}</span></button><div class='menu' id='user-menu'><a href='/~profile'>Profile</a><a href='/~notifications'>Notifications</a><a href='/~admin/users'>Administration</a><form method='post' action='/logout'><button class='menu-item' type='submit'>Sign out</button></form></div></span>",
                 esc(&initial.to_string()),
                 esc(name)
             )
@@ -226,22 +336,22 @@ pub fn page(title: &str, user: Option<&str>, body: &str) -> String {
     let account = account_html(user);
     format!(
         "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>\
-<title>{} · Weld</title><style>{CSS}</style>{THEME_SCRIPT}</head>\
+<title>{} · Weld</title>{FAVICON}<style>{CSS}</style>{THEME_SCRIPT}</head>\
 <body>\
 <aside class='sidebar' id='sidebar'>\
-<a class='sidebar-brand' href='/'><span class='logo-mark'>W</span>Weld</a><nav>\
+<a class='sidebar-brand' href='/'>{LOGO_SVG}<span class='logo-text'>Weld</span></a><button type='button' id='sider-toggle' class='icon-btn' title='Collapse sidebar'>«</button><nav>\
 <p class='nav-group'>Workspace</p>\
-<a class='nav' href='/'><span class='nav-ic'>⌂</span>Dashboard</a>\
-<a class='nav' href='/~projects'><span class='nav-ic'>▦</span>Projects</a>\
-<a class='nav' href='/~pulls'><span class='nav-ic'>⑂</span>Pull Requests</a>\
-<a class='nav' href='/~issues'><span class='nav-ic'>◎</span>Issues</a>\
-<a class='nav' href='/~builds'><span class='nav-ic'>▶</span>Builds</a>\
-<a class='nav' href='/~packages'><span class='nav-ic'>▣</span>Packages</a>\
-<a class='nav' href='/~workspaces'><span class='nav-ic'>⧉</span>Workspaces</a>\
+<a class='nav' href='/'><span class='nav-ic'>⌂</span><span class='lbl'>Dashboard</span></a>\
+<a class='nav' href='/~projects'><span class='nav-ic'>▦</span><span class='lbl'>Projects</span></a>\
+<a class='nav' href='/~pulls'><span class='nav-ic'>⑂</span><span class='lbl'>Pull Requests</span></a>\
+<a class='nav' href='/~issues'><span class='nav-ic'>◎</span><span class='lbl'>Issues</span></a>\
+<a class='nav' href='/~builds'><span class='nav-ic'>▶</span><span class='lbl'>Builds</span></a>\
+<a class='nav' href='/~packages'><span class='nav-ic'>▣</span><span class='lbl'>Packages</span></a>\
+<a class='nav' href='/~workspaces'><span class='nav-ic'>⧉</span><span class='lbl'>Workspaces</span></a>\
 <p class='nav-group'>Find</p>\
-<a class='nav' href='/~code-search/text'><span class='nav-ic'>⌕</span>Code Search</a>\
-<a class='nav' href='/~dashboards'><span class='nav-ic'>▤</span>Dashboards</a>\
-<a class='nav' href='/~notifications'><span class='nav-ic'>🔔</span>Notifications</a>\
+<a class='nav' href='/~code-search/text'><span class='nav-ic'>⌕</span><span class='lbl'>Code Search</span></a>\
+<a class='nav' href='/~dashboards'><span class='nav-ic'>▤</span><span class='lbl'>Dashboards</span></a>\
+<a class='nav' href='/~notifications'><span class='nav-ic'>🔔</span><span class='lbl'>Notifications</span></a>\
 </nav><div class='sidebar-foot'>Weld 0.1.0</div></aside>\
 <header class='topbar'><span class='crumb'><a href='/~projects'>Projects</a></span>\
 <span class='right'>\
@@ -252,14 +362,16 @@ pub fn page(title: &str, user: Option<&str>, body: &str) -> String {
 <button type='button' data-mode='auto' role='radio' aria-checked='true'>Auto</button></span>\
 <a class='icon-btn' href='/~notifications' title='Notifications'>{BELL_SVG}</a>\
 {account}</span></header>\
-<main class='main'>{body}</main>\
+<main class='main'>{body}</main>{PALETTE_HTML}{PALETTE_JS}{TOAST_JS}\
 <script>\
 var here=location.pathname;\
 document.querySelectorAll('.sidebar a.nav').forEach(function(a){{var h=a.getAttribute('href');if(h===here||(h!=='/'&&here.indexOf(h)===0))a.setAttribute('aria-current','page');}});\
 function setMode(m){{document.querySelectorAll('.dh-seg button').forEach(function(b){{b.setAttribute('aria-checked',b.dataset.mode===m?'true':'false');}});document.cookie='colorMode='+m+';path=/;max-age=31536000';var dark=m==='dark'||(m==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark-mode',dark);document.body.classList.toggle('dark-mode',dark);}}\
 document.querySelectorAll('.dh-seg button').forEach(function(b){{b.addEventListener('click',function(){{setMode(b.dataset.mode);}});}});\
 var cm=document.cookie.match(/colorMode=(light|dark|auto)/);setMode(cm?cm[1]:'auto');\
-document.addEventListener('keydown',function(e){{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){{e.preventDefault();location.href='/~command-palette';}}}});\
+document.getElementById('sider-toggle')?.addEventListener('click',function(){{var c=document.body.classList.toggle('sidebar-collapsed');document.cookie='weld_sidebar='+(c?'collapsed':'open')+';path=/;max-age=31536000';this.textContent=c?'»':'«';}});\
+if(document.cookie.indexOf('weld_sidebar=collapsed')>=0){{document.body.classList.add('sidebar-collapsed');var st=document.getElementById('sider-toggle');if(st)st.textContent='»';}}var umb=document.getElementById('user-menu-btn'),um=document.getElementById('user-menu');if(umb&&um){{umb.addEventListener('click',function(e){{e.stopPropagation();um.classList.toggle('open');}});document.addEventListener('click',function(e){{if(!e.target.closest('.menu-wrap'))um.classList.remove('open');}});document.addEventListener('keydown',function(e){{if(e.key==='Escape')um.classList.remove('open');}});}}
+document.addEventListener('keydown',function(e){{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){{e.preventDefault();if(window.palOpen)palOpen();}}}});\
 </script>\
 </body></html>",
         esc(title),
@@ -272,8 +384,8 @@ document.addEventListener('keydown',function(e){{if((e.metaKey||e.ctrlKey)&&e.ke
 pub fn page_auth(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>\
-<title>{} · Weld</title><style>{CSS}</style>{THEME_SCRIPT}</head>\
-<body><main style='padding:24px'><div class='auth-brand'><a class='sidebar-brand' style='border:0' href='/'><span class='logo-mark'>W</span>Weld</a></div>{body}</main>\
+<title>{} · Weld</title>{FAVICON}<style>{CSS}</style>{THEME_SCRIPT}</head>\
+<body><main style='padding:24px'><div class='auth-brand'><a class='sidebar-brand' style='border:0' href='/'>{LOGO_SVG}<span class='logo-text'>Weld</span></a></div>{body}</main>\
 <div style='text-align:center;padding-bottom:32px'><span class='dh-seg' role='radiogroup' aria-label='Color mode'>\
 <button type='button' data-mode='light' role='radio' aria-checked='false'>Light</button>\
 <button type='button' data-mode='dark' role='radio' aria-checked='false'>Dark</button>\

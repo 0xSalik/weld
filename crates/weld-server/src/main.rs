@@ -350,7 +350,10 @@ async fn create_project(
     }
     write_hook_files(&s.data_dir, s.port, project.id);
     let _ = user;
-    Redirect::to(&format!("/projects/{}/~files", project.path)).into_response()
+    with_flash(
+        Redirect::to(&format!("/projects/{}/~files", project.path)).into_response(),
+        "Project created",
+    )
 }
 
 async fn project_overview(
@@ -697,7 +700,10 @@ async fn pull_create(
                 "pull.opened",
                 serde_json::json!({"project": p.path, "number": pr.number, "title": pr.title}),
             );
-            Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
+            with_flash(
+                Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response(),
+                "Pull request created",
+            )
         }
         Err(e) => err_page(&s, &headers, &e).into_response(),
     }
@@ -1295,7 +1301,7 @@ async fn issues_list(
 <div class='row'><label>Body</label><textarea name='body' rows='3'></textarea></div>\
 <div class='row'><label>Labels (comma separated)</label><input name='labels'></div>\
 <button>Create issue</button></form>\
-<table><thead><tr><th>#</th><th>Title</th><th>Labels</th><th>State</th></tr></thead><tbody>{rows}</tbody></table>\
+<input id='live-filter' placeholder='Filter loaded issues…' style='margin-bottom:12px'><table><thead><tr><th>#</th><th>Title</th><th>Labels</th><th>State</th></tr></thead><tbody id='issue-rows'>{rows}</tbody></table><script>document.getElementById('live-filter')?.addEventListener('input',function(e){{var q=e.target.value.toLowerCase();document.querySelectorAll('#issue-rows tr').forEach(function(r){{r.style.display=r.textContent.toLowerCase().includes(q)?'':'none';}});}});</script>\
 <h2>Saved queries</h2><ul>{saved_rows}</ul>\
 <form method='post' action='/~saved-queries'><input type='hidden' name='kind' value='issues'>\
 <input name='name' placeholder='name' required> <input name='query_text' placeholder='query' required> <button>Save query</button></form></div>",
@@ -1394,7 +1400,7 @@ async fn issue_create(
                 "issue.created",
                 serde_json::json!({"project": p.path, "number": i.number, "title": i.title}),
             );
-            Redirect::to(&link).into_response()
+            with_flash(Redirect::to(&link).into_response(), "Issue created")
         }
         Err(e) => err_page(&s, &headers, &e).into_response(),
     }
@@ -2311,8 +2317,8 @@ async fn build_detail(
     let body = format!(
         "<div class='card'><h1>Build #{} — {}</h1><p>{} · {} · {} · {}</p>\
 <form method='post' action='/projects/{}/~builds/{}/cancel'><button class='ghost'>Cancel</button></form>\
-{reports_html}<pre id='log'>{}</pre>\
-<script>setInterval(async()=>{{let r=await fetch('/projects/{}/~builds/{}/log');document.getElementById('log').textContent=await r.text();}},2000);</script></div>",
+<div class='dh-tabs' role='tablist'><button type='button' data-tab='log' aria-selected='true'>Log</button><button type='button' data-tab='reports' aria-selected='false'>Reports</button></div><div id='tab-log'><pre id='log'>{}</pre></div><div id='tab-reports' hidden>{reports_html}</div>\
+<script>setInterval(async()=>{{let r=await fetch('/projects/{}/~builds/{}/log');var el=document.getElementById('log');if(el)el.textContent=await r.text();}},2000);document.querySelectorAll('.dh-tabs button').forEach(function(b){{b.addEventListener('click',function(){{document.querySelectorAll('.dh-tabs button').forEach(function(x){{x.setAttribute('aria-selected',x===b?'true':'false');}});document.getElementById('tab-log').hidden=b.dataset.tab!=='log';document.getElementById('tab-reports').hidden=b.dataset.tab!=='reports';}});}});</script></div>",
         b.number,
         weld_web::esc(&b.job_name),
         weld_web::esc(&b.status),
@@ -7273,7 +7279,10 @@ async fn secret_save(
     };
     let enc = encrypt_secret(&f.value);
     let _ = s.db.lock().unwrap().set_secret(p.id, f.name.trim(), &enc);
-    Redirect::to(&format!("/projects/{}/~settings/secrets", p.path)).into_response()
+    with_flash(
+        Redirect::to(&format!("/projects/{}/~settings/secrets", p.path)).into_response(),
+        "Secret saved",
+    )
 }
 
 #[derive(Deserialize)]
@@ -8677,6 +8686,141 @@ fn status_dot_html(state: &str) -> String {
     )
 }
 
+fn with_flash(mut resp: Response, msg: &str) -> Response {
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        axum::http::HeaderValue::from_str(&format!(
+            "weld_flash={}; Path=/; SameSite=Lax",
+            urlencode(msg)
+        ))
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("weld_flash=ok; Path=/")),
+    );
+    resp
+}
+
+async fn api_palette(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<SearchParam>,
+) -> Response {
+    if api_auth(&s, &headers).is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({"groups":[]})),
+        )
+            .into_response();
+    }
+    let q = qp.q.clone().unwrap_or_default().to_ascii_lowercase();
+    let (projects, issues, pulls) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.list_projects().unwrap_or_default(),
+            db.list_issues(None).unwrap_or_default(),
+            db.list_pulls(None).unwrap_or_default(),
+        )
+    };
+    let path_of = |pid: i64| {
+        projects
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.path.clone())
+            .unwrap_or_default()
+    };
+    let item = |title: String, url: String, hint: &str, icon: &str| serde_json::json!({"title": title, "url": url, "hint": hint, "icon": icon});
+    let mut groups: Vec<serde_json::Value> = Vec::new();
+    let proj_items: Vec<_> = projects
+        .iter()
+        .filter(|p| q.is_empty() || p.path.to_ascii_lowercase().contains(&q))
+        .take(8)
+        .map(|p| {
+            item(
+                p.path.clone(),
+                format!("/projects/{}", p.path),
+                "project",
+                "▦",
+            )
+        })
+        .collect();
+    if !proj_items.is_empty() {
+        groups.push(serde_json::json!({"label": "Projects", "items": proj_items}));
+    }
+    if !q.is_empty() {
+        let issue_items: Vec<_> = issues
+            .iter()
+            .filter(|i| i.title.to_ascii_lowercase().contains(&q))
+            .take(8)
+            .map(|i| {
+                item(
+                    format!("#{} {}", i.number, i.title),
+                    format!("/projects/{}/~issues/{}", path_of(i.project_id), i.number),
+                    "issue",
+                    "◎",
+                )
+            })
+            .collect();
+        if !issue_items.is_empty() {
+            groups.push(serde_json::json!({"label": "Issues", "items": issue_items}));
+        }
+        let pull_items: Vec<_> = pulls
+            .iter()
+            .filter(|pr| pr.title.to_ascii_lowercase().contains(&q))
+            .take(8)
+            .map(|pr| {
+                item(
+                    format!("#{} {}", pr.number, pr.title),
+                    format!("/projects/{}/~pulls/{}", path_of(pr.project_id), pr.number),
+                    "pull request",
+                    "⑂",
+                )
+            })
+            .collect();
+        if !pull_items.is_empty() {
+            groups.push(serde_json::json!({"label": "Pull Requests", "items": pull_items}));
+        }
+        let mut file_items = Vec::new();
+        for p in &projects {
+            if file_items.len() >= 10 {
+                break;
+            }
+            let bare = weld_git::bare_path(&s.data_dir, p.id);
+            if let Ok(files) = weld_search::search_files(&bare, "HEAD", &q) {
+                for f in files.iter().take(10 - file_items.len()) {
+                    file_items.push(item(
+                        format!("{}/{}", p.path, f),
+                        format!("/projects/{}/~files/{}", p.path, f),
+                        "file",
+                        "▤",
+                    ));
+                }
+            }
+        }
+        if !file_items.is_empty() {
+            groups.push(serde_json::json!({"label": "Files", "items": file_items}));
+        }
+    }
+    let commands: Vec<serde_json::Value> = [
+        ("New project", "/projects/new"),
+        ("Import repository", "/~import"),
+        ("Notifications", "/~notifications"),
+        ("Dashboards", "/~dashboards"),
+        ("Builds", "/~builds"),
+        ("Packages", "/~packages"),
+        ("Workspaces", "/~workspaces"),
+        ("Code search", "/~code-search/text"),
+        ("AI assistant", "/~ai"),
+        ("Administration", "/~admin/users"),
+        ("Your profile", "/~profile"),
+    ]
+    .iter()
+    .filter(|(title, _)| q.is_empty() || title.to_ascii_lowercase().contains(&q))
+    .map(|(title, url)| item(title.to_string(), url.to_string(), "command", "⌘"))
+    .collect();
+    if !commands.is_empty() {
+        groups.push(serde_json::json!({"label": "Commands", "items": commands}));
+    }
+    axum::Json(serde_json::json!({"groups": groups})).into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -9419,6 +9563,7 @@ fn router(state: AppState) -> Router {
         .route("/~code-search/symbols", get(code_search_symbols))
         .route("/projects/{name}/~stats", get(project_stats))
         .route("/~command-palette", get(command_palette))
+        .route("/api/palette", get(api_palette))
         .route("/~workspaces", get(workspaces_global))
         .route(
             "/projects/{name}/~workspaces",
