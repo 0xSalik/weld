@@ -3659,48 +3659,86 @@ async fn workspace_terminal_ws(
     let _ = std::fs::create_dir_all(&dir);
     ws.on_upgrade(move |socket| async move {
         use futures_util::StreamExt;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut child = match tokio::process::Command::new("sh")
-            .args(["-c", "exec sh 2>&1"])
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
+        use portable_pty::{CommandBuilder, PtySize};
+        let pty_system = portable_pty::native_pty_system();
+        let pair = match pty_system.openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.cwd(&dir);
+        let mut child = match pair.slave.spawn_command(cmd) {
             Ok(c) => c,
             Err(_) => return,
         };
-        let mut stdin = child.stdin.take().expect("stdin");
-        let mut stdout = child.stdout.take().expect("stdout");
+        drop(pair.slave);
+        let master = std::sync::Arc::new(std::sync::Mutex::new(pair.master));
+        let mut reader = match master.lock().unwrap().try_clone_reader() {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let mut writer = match master.lock().unwrap().take_writer() {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        // Reader thread (blocking) -> async channel -> websocket.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         let mut socket = socket;
-        let mut buf = [0u8; 4096];
         loop {
             tokio::select! {
                 msg = socket.next() => {
                     match msg {
                         Some(Ok(axum::extract::ws::Message::Text(t))) => {
-                            if stdin.write_all(t.as_bytes()).await.is_err() { break; }
+                            use std::io::Write as _;
+                            // Resize control messages: {"resize":[cols,rows]}
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+                                if let Some(arr) = v.get("resize").and_then(|r| r.as_array()) {
+                                    let cols = arr.first().and_then(|c| c.as_u64()).unwrap_or(80) as u16;
+                                    let rows = arr.get(1).and_then(|c| c.as_u64()).unwrap_or(24) as u16;
+                                    let _ = master.lock().unwrap().resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+                                    continue;
+                                }
+                            }
+                            if writer.write_all(t.as_bytes()).is_err() { break; }
+                            let _ = writer.flush();
                         }
                         Some(Ok(axum::extract::ws::Message::Close(_))) | None => break,
                         Some(Ok(_)) => {}
                         Some(Err(_)) => break,
                     }
                 }
-                n = stdout.read(&mut buf) => {
-                    match n {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                chunk = rx.recv() => {
+                    match chunk {
+                        Some(bytes) => {
+                            let text = String::from_utf8_lossy(&bytes).into_owned();
                             if socket.send(axum::extract::ws::Message::Text(text.into())).await.is_err() { break; }
                         }
-                        Err(_) => break,
+                        None => break,
                     }
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
             }
         }
-        let _ = child.kill().await;
+        let _ = child.kill();
+        let _ = child.wait();
     })
     .into_response()
 }
