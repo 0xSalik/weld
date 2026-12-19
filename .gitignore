@@ -10,3 +10,5 @@ data/
 ui/build/
 ui/node_modules/
 ui/.svelte-kit/
+target-linux/
+target-linux-x64/

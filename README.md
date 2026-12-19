@@ -20,6 +20,7 @@ REST shapes, so existing pipelines and clients keep working.
 
 ## Table of contents
 
+- [Screenshots](#screenshots)
 - [Features](#features)
 - [Quickstart](#quickstart)
 - [Architecture](#architecture)
@@ -34,6 +35,17 @@ REST shapes, so existing pipelines and clients keep working.
 - [Design decisions](#design-decisions)
 - [Known limitations](#known-limitations)
 - [License](#license)
+
+## Screenshots
+
+Captured from a seeded demo instance (dark theme):
+
+![Weld dashboard](screenshots/dashboard.png)
+
+| | |
+|---|---|
+| ![Project file browser](screenshots/project.png) | ![Pull request detail](screenshots/pull-request.png) |
+| ![Issues list](screenshots/issues.png) | ![Build log with reports tabs](screenshots/build.png) |
 
 ## Features
 
@@ -74,6 +86,12 @@ git clone http://alice:YOUR_PASSWORD@localhost:6610/projects/demo.git
 # or over SSH (register your key at /profile first):
 git clone ssh://git@localhost:6611/demo.git
 ```
+
+Prebuilt binaries (Linux x86_64/ARM64, macOS ARM64, Windows x86_64) are on
+the [Releases page](https://github.com/0xSalik/weld/releases) — download,
+extract, and run `./weld` (`weld.exe` on Windows). Each archive also
+contains `weld-agent` and the `tod` CLI. Runtime requirement: `git` on
+`PATH`.
 
 Docker:
 
