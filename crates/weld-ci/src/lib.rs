@@ -469,6 +469,86 @@ pub fn template_map(spec: &BuildSpec) -> std::collections::HashMap<String, Vec<S
         .collect()
 }
 
+fn u16le(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+}
+
+fn u32le(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([
+        *b.get(off)?,
+        *b.get(off + 1)?,
+        *b.get(off + 2)?,
+        *b.get(off + 3)?,
+    ]))
+}
+
+/// Read all entries of a zip archive via its central directory
+/// (stored + deflate entries; no extraction to disk, no symlink handling).
+pub fn zip_entries(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    let Some(eocd) = (data.len().saturating_sub(65557)..data.len().saturating_sub(21))
+        .rev()
+        .find(|&i| data.get(i..i + 4) == Some(b"PK\x05\x06"))
+    else {
+        return out;
+    };
+    let Some(count) = u16le(data, eocd + 10) else {
+        return out;
+    };
+    let Some(mut pos) = u32le(data, eocd + 16).map(|v| v as usize) else {
+        return out;
+    };
+    for _ in 0..count {
+        if data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
+            break;
+        }
+        let (
+            Some(method),
+            Some(comp_size),
+            Some(name_len),
+            Some(extra_len),
+            Some(comment_len),
+            Some(local_off),
+        ) = (
+            u16le(data, pos + 10),
+            u32le(data, pos + 20),
+            u16le(data, pos + 28),
+            u16le(data, pos + 30),
+            u16le(data, pos + 32),
+            u32le(data, pos + 42),
+        )
+        else {
+            break;
+        };
+        let name =
+            String::from_utf8_lossy(&data[pos + 46..pos + 46 + name_len as usize]).into_owned();
+        let lname = u16le(data, local_off as usize + 26).unwrap_or(0) as usize;
+        let lextra = u16le(data, local_off as usize + 28).unwrap_or(0) as usize;
+        let data_off = local_off as usize + 30 + lname + lextra;
+        if let Some(raw) = data.get(data_off..data_off + comp_size as usize) {
+            let content = match method {
+                0 => raw.to_vec(),
+                8 => {
+                    let mut decoded = Vec::new();
+                    if flate2::read::DeflateDecoder::new(raw)
+                        .read_to_end(&mut decoded)
+                        .is_ok()
+                    {
+                        decoded
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            };
+            out.push((name, content));
+        }
+        pos += 46 + name_len as usize + extra_len as usize + comment_len as usize;
+    }
+    out
+}
+
 fn fnv1a_hex(data: &[u8]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in data {

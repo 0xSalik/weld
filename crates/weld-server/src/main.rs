@@ -9568,16 +9568,10 @@ fn import_backup(
     zip_path: &std::path::Path,
     site_dir: Option<&std::path::Path>,
 ) -> Result<String, String> {
-    let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let data = std::fs::read(zip_path).map_err(|e| e.to_string())?;
     let mut tables: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().to_string();
-        let mut content = String::new();
-        use std::io::Read as _;
-        let _ = entry.read_to_string(&mut content);
-        tables.insert(name, content);
+    for (name, bytes) in weld_ci::zip_entries(&data) {
+        tables.insert(name, String::from_utf8_lossy(&bytes).into_owned());
     }
     let table = |n: &str| tables.get(n).cloned().unwrap_or_default();
 
