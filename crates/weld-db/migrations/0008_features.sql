@@ -1,14 +1,4 @@
--- P10 Enterprise: license, cluster nodes, dashboards, quotas, audit
-CREATE TABLE IF NOT EXISTS license (
-    id INTEGER PRIMARY KEY,
-    token TEXT NOT NULL DEFAULT '',
-    holder TEXT NOT NULL DEFAULT '',
-    edition TEXT NOT NULL DEFAULT 'ce',
-    seats INTEGER NOT NULL DEFAULT 0,
-    expires_unix INTEGER NOT NULL DEFAULT 0,
-    verified INTEGER NOT NULL DEFAULT 0
-);
-INSERT OR IGNORE INTO license(id) VALUES (1);
+-- Cluster nodes, dashboards, quotas, audit
 CREATE TABLE IF NOT EXISTS cluster_nodes (
     name TEXT PRIMARY KEY,
     last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),

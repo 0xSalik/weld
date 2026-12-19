@@ -10,7 +10,7 @@ pub const MIGRATION_0004: &str = include_str!("../migrations/0004_builds.sql");
 pub const MIGRATION_0005: &str = include_str!("../migrations/0005_packages.sql");
 pub const MIGRATION_0006: &str = include_str!("../migrations/0006_workspaces.sql");
 pub const MIGRATION_0007: &str = include_str!("../migrations/0007_ai.sql");
-pub const MIGRATION_0008: &str = include_str!("../migrations/0008_ee.sql");
+pub const MIGRATION_0008: &str = include_str!("../migrations/0008_features.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -1138,16 +1138,6 @@ impl Db {
 }
 
 #[derive(Debug, Clone)]
-pub struct StoredLicense {
-    pub token: String,
-    pub holder: String,
-    pub edition: String,
-    pub seats: i64,
-    pub expires_unix: i64,
-    pub verified: bool,
-}
-
-#[derive(Debug, Clone)]
 pub struct AuditEntry {
     pub id: i64,
     pub user_id: Option<i64>,
@@ -1165,39 +1155,6 @@ pub struct Dashboard {
 }
 
 impl Db {
-    pub fn license(&self) -> Result<StoredLicense, String> {
-        self.conn
-            .query_row(
-                "SELECT token,holder,edition,seats,expires_unix,verified FROM license WHERE id=1",
-                [],
-                |r| {
-                    Ok(StoredLicense {
-                        token: r.get(0)?,
-                        holder: r.get(1)?,
-                        edition: r.get(2)?,
-                        seats: r.get(3)?,
-                        expires_unix: r.get(4)?,
-                        verified: r.get::<_, i64>(5)? != 0,
-                    })
-                },
-            )
-            .map_err(|e| e.to_string())
-    }
-    pub fn set_license(
-        &self,
-        token: &str,
-        lic: &weld_license::License,
-        verified: bool,
-    ) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO license(id,token,holder,edition,seats,expires_unix,verified) VALUES(1,?1,?2,?3,?4,?5,?6) \
-                 ON CONFLICT(id) DO UPDATE SET token=?1,holder=?2,edition=?3,seats=?4,expires_unix=?5,verified=?6",
-                params![token, lic.holder, lic.edition, lic.seats as i64, lic.expires_unix, verified as i64],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
     pub fn now_unix(&self) -> i64 {
         self.conn
             .query_row("SELECT CAST(strftime('%s','now') AS INTEGER)", [], |r| {

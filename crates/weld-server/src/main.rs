@@ -3419,129 +3419,7 @@ async fn api_build_run(
     }
 }
 
-// ---- Enterprise: license, cluster, storage, dashboards, audit (P10) ----
-
-fn current_license(s: &AppState) -> Option<weld_license::License> {
-    let db = s.db.lock().ok()?;
-    let stored = db.license().ok()?;
-    if stored.token.is_empty() {
-        return None;
-    }
-    weld_license::parse_unverified(&stored.token).ok()
-}
-
-fn ee_is_active(s: &AppState) -> bool {
-    let (lic, now) = {
-        let db = s.db.lock().unwrap();
-        let now = db.now_unix();
-        let l = db.license().ok().and_then(|st| {
-            if st.token.is_empty() {
-                None
-            } else {
-                weld_license::parse_unverified(&st.token).ok()
-            }
-        });
-        (l, now)
-    };
-    weld_license::ee_active(lic.as_ref(), now)
-}
-
-async fn license_page(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let user = current_user(&s, &headers);
-    let (stored, now) = {
-        let db = s.db.lock().unwrap();
-        (
-            db.license().unwrap_or(weld_db::StoredLicense {
-                token: String::new(),
-                holder: String::new(),
-                edition: "ce".into(),
-                seats: 0,
-                expires_unix: 0,
-                verified: false,
-            }),
-            db.now_unix(),
-        )
-    };
-    let lic = current_license(&s);
-    let status = match &lic {
-        None => "No license installed (CE features only).".to_string(),
-        Some(l) => format!(
-            "{} edition for {}, {} seats, expires {} ({}), signature {}",
-            l.edition,
-            l.holder,
-            l.seats,
-            l.expires_unix,
-            if weld_license::is_expired(l, now) {
-                "EXPIRED — EE features disabled, server keeps running"
-            } else {
-                "active"
-            },
-            if stored.verified {
-                "verified"
-            } else {
-                "UNVERIFIED (no WELD_LICENSE_PUBKEY configured)"
-            }
-        ),
-    };
-    let body = format!(
-        "<div class='card'><h1>License</h1><p>{}</p>\
-<form method='post' action='/~admin/license'><div class='row'><label>License token</label><textarea name='token' rows='3' required></textarea></div><button>Install license</button></form>\
-<p class='muted'>Verification key: env <code>WELD_LICENSE_PUBKEY</code> (64 hex chars). Build flag: <code>--features ee</code> ({})</p></div>",
-        weld_web::esc(&status),
-        if cfg!(feature = "ee") { "compiled in" } else { "not compiled in" }
-    );
-    Html(weld_web::page(
-        "License",
-        user.as_ref().map(|u| u.name.as_str()),
-        &body,
-    ))
-    .into_response()
-}
-
-#[derive(Deserialize)]
-struct LicenseForm {
-    token: String,
-}
-
-async fn license_save(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Form(f): Form<LicenseForm>,
-) -> Response {
-    let user = match current_user(&s, &headers) {
-        Some(u) => u,
-        None => return Redirect::to("/login").into_response(),
-    };
-    let token = f.token.trim().to_string();
-    let pubkey_hex = std::env::var("WELD_LICENSE_PUBKEY").unwrap_or_default();
-    let (lic, verified) = if pubkey_hex.len() == 64 {
-        let mut pk = [0u8; 32];
-        for i in 0..32 {
-            pk[i] = u8::from_str_radix(&pubkey_hex[2 * i..2 * i + 2], 16).unwrap_or(0);
-        }
-        match weld_license::verify(&pk, &token) {
-            Ok(l) => (l, true),
-            Err(e) => {
-                return err_page(&s, &headers, &format!("license signature invalid: {e}"))
-                    .into_response()
-            }
-        }
-    } else {
-        match weld_license::parse_unverified(&token) {
-            Ok(l) => (l, false),
-            Err(e) => {
-                return err_page(&s, &headers, &format!("license does not parse: {e}"))
-                    .into_response()
-            }
-        }
-    };
-    let _ = s.db.lock().unwrap().set_license(&token, &lic, verified);
-    let _ =
-        s.db.lock()
-            .unwrap()
-            .audit(Some(user.id), "license.install", &lic.edition);
-    Redirect::to("/~admin/license").into_response()
-}
+// ---- Cluster, storage, dashboards, audit (integrated features) ----
 
 #[derive(Deserialize)]
 struct HeartbeatForm {
@@ -3584,7 +3462,7 @@ async fn cluster_page(State(s): State<AppState>, headers: HeaderMap) -> Html<Str
         })
         .collect();
     Html(weld_web::page("Cluster", user.as_ref().map(|u| u.name.as_str()),
-        &format!("<div class='card'><h1>Cluster</h1><p>Leader (first registered): <b>{}</b></p><p class='muted'>Nodes heartbeat via <code>POST /cluster/heartbeat</code>. Full proxy routing/replication is an EE follow-up (see docs/spec/ee.md).</p><table><tbody>{rows}</tbody></table></div>", weld_web::esc(&leader))))
+        &format!("<div class='card'><h1>Cluster</h1><p>Leader (first registered): <b>{}</b></p><p class='muted'>Nodes heartbeat via <code>POST /cluster/heartbeat</code>. Full proxy routing/replication is a follow-up (see docs/spec/features.md).</p><table><tbody>{rows}</tbody></table></div>", weld_web::esc(&leader))))
 }
 
 fn dir_size(path: &std::path::Path) -> u64 {
@@ -3747,7 +3625,6 @@ fn gadget_html(s: &AppState, gadget: &str) -> String {
 
 async fn dashboards_page(State(s): State<AppState>, headers: HeaderMap) -> Response {
     let user = current_user(&s, &headers);
-    let ee = ee_is_active(&s);
     let mut body = String::from("<div class='card'><h1>Dashboard</h1>");
     for g in ["projects", "open-issues", "open-pulls", "builds"] {
         body.push_str(&gadget_html(&s, g));
@@ -3758,29 +3635,23 @@ async fn dashboards_page(State(s): State<AppState>, headers: HeaderMap) -> Respo
             let db = s.db.lock().unwrap();
             db.list_dashboards(u.id).unwrap_or_default()
         };
-        if !ee && !custom.is_empty() {
-            body.push_str("<div class='card'><h2>Custom dashboards</h2><p>An active EE license is required to view custom dashboards.</p></div>");
-        }
         for d in &custom {
             body.push_str(&format!(
                 "<div class='card'><h2>{}</h2><p class='muted'>gadgets: {}</p>",
                 weld_web::esc(&d.name),
                 weld_web::esc(&d.gadgets)
             ));
-            if ee {
-                for g in d.gadgets.split(',') {
-                    body.push_str(&gadget_html(&s, g));
-                }
+            for g in d.gadgets.split(',') {
+                body.push_str(&gadget_html(&s, g));
             }
             body.push_str("</div>");
         }
-        body.push_str(&format!(
-            "<div class='card'><h2>New custom dashboard{}</h2><form method='post' action='/~dashboards'>\
+        body.push_str(
+            "<div class='card'><h2>New custom dashboard</h2><form method='post' action='/~dashboards'>\
 <div class='row'><label>Name</label><input name='name' required></div>\
 <div class='row'><label>Gadgets (comma list: projects,open-issues,open-pulls,builds)</label><input name='gadgets'></div>\
 <button>Create dashboard</button></form></div>",
-            if ee { "" } else { " (requires EE license)" }
-        ));
+        );
     }
     Html(weld_web::page(
         "Dashboards",
@@ -3805,14 +3676,6 @@ async fn dashboard_create(
         Some(u) => u,
         None => return Redirect::to("/login").into_response(),
     };
-    if !ee_is_active(&s) {
-        return err_page(
-            &s,
-            &headers,
-            "Custom dashboards require an active EE license (see /~admin/license).",
-        )
-        .into_response();
-    }
     let _ =
         s.db.lock()
             .unwrap()
@@ -4316,7 +4179,6 @@ fn router(state: AppState) -> Router {
         .route("/api/pulls", get(api_pulls))
         .route("/api/builds", get(api_builds))
         .route("/api/builds/run", post(api_build_run))
-        .route("/~admin/license", get(license_page).post(license_save))
         .route("/cluster/heartbeat", post(cluster_heartbeat))
         .route("/~cluster", get(cluster_page))
         .route("/projects/{name}/~storage", get(storage_page))

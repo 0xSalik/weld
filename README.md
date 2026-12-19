@@ -1,6 +1,6 @@
 # Weld
 
-A Rust rewrite of a Git hosting + CI/CD + issues platform (CE + EE scope),
+A Rust rewrite of a Git hosting + CI/CD + issues platform,
 targeting a single small binary: embedded SQLite by default, server-rendered
 UI, Git over HTTP/SSH, CI/CD with a compatible `.onedev-buildspec.yml`.
 
