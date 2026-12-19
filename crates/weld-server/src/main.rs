@@ -9235,10 +9235,16 @@ fn issue_json(s: &AppState, i: &weld_db::Issue) -> serde_json::Value {
     })
 }
 
+#[derive(Deserialize)]
+struct IssuesQuery {
+    name: Option<String>,
+    q: Option<String>,
+}
+
 async fn api_issues_list(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Query(qp): Query<PackParam>,
+    Query(qp): Query<IssuesQuery>,
 ) -> Response {
     let user = match api_current_user(&s, &headers) {
         Ok(u) => u,
@@ -9258,7 +9264,7 @@ async fn api_issues_list(
         let db = s.db.lock().unwrap();
         db.list_issues(project_id).unwrap_or_default()
     };
-    let filtered = match filter_issues(&s, all, None, Some(&user.name)) {
+    let filtered = match filter_issues(&s, all, qp.q.as_deref(), Some(&user.name)) {
         Ok(v) => v,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
     };
@@ -11112,6 +11118,36 @@ async fn api_packages(
     axum::Json(serde_json::json!({"packages": packs.iter().map(|pk| serde_json::json!({"format": pk.format, "name": pk.name, "version": pk.version, "filename": pk.filename, "size": pk.size, "sha256": pk.blob_sha256})).collect::<Vec<_>>()})).into_response()
 }
 
+async fn api_packages_global(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let packs = {
+        let db = s.db.lock().unwrap();
+        db.list_packs(None, None, None).unwrap_or_default()
+    };
+    let projects: std::collections::HashMap<i64, String> = {
+        let db = s.db.lock().unwrap();
+        db.list_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.id, p.path))
+            .collect()
+    };
+    axum::Json(serde_json::json!({"packages": packs.iter().map(|pk| serde_json::json!({"project": projects.get(&pk.project_id).cloned().unwrap_or_default(), "format": pk.format, "name": pk.name, "version": pk.version, "filename": pk.filename, "size": pk.size})).collect::<Vec<_>>()})).into_response()
+}
+
+async fn api_workspaces_global(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if api_current_user(&s, &headers).is_err() {
+        return json_err(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    let list = {
+        let db = s.db.lock().unwrap();
+        db.list_workspaces(None).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({"workspaces": list.iter().map(|w| serde_json::json!({"id": w.id, "project_id": w.project_id, "name": w.name, "branch": w.branch, "status": w.status})).collect::<Vec<_>>()})).into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -11995,6 +12031,8 @@ fn router(state: AppState) -> Router {
         )
         .route("/api/ai/chat", post(api_ai_chat))
         .route("/api/import", post(api_import))
+        .route("/api/packages", get(api_packages_global))
+        .route("/api/workspaces", get(api_workspaces_global))
         .route("/projects/{name}/~workspaces", post(workspace_create))
         .route(
             "/projects/{name}/~workspaces/{id}/{action}",
