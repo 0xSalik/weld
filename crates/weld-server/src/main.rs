@@ -4150,6 +4150,127 @@ async fn wiki_save_common(
     }
 }
 
+async fn maven_handler(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, path)): Path<(String, String)>,
+    mut req: Request<Body>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let method = req.method().clone();
+    if method == axum::http::Method::PUT {
+        if current_user(&s, &headers).is_none() && basic_auth_user(&s, &headers).is_none() {
+            return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+        }
+        let body: Bytes = axum::body::to_bytes(std::mem::take(req.body_mut()), 512 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let segments: Vec<&str> = path.split('/').collect();
+        let (pack_name, version) = if segments.len() >= 3 {
+            (
+                segments[..segments.len() - 2].join("/"),
+                segments[segments.len() - 2].to_string(),
+            )
+        } else {
+            (path.clone(), String::new())
+        };
+        return match store_pack(&s, p.id, "maven", &pack_name, &version, &path, &body) {
+            Ok(_) => StatusCode::OK.into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        };
+    }
+    // GET
+    if path.ends_with("maven-metadata.xml") {
+        let artifact_dir = path
+            .strip_suffix("/maven-metadata.xml")
+            .unwrap_or("")
+            .to_string();
+        let packs = {
+            let db = s.db.lock().unwrap();
+            db.list_packs(Some(p.id), Some("maven"), None)
+                .unwrap_or_default()
+        };
+        let mut versions: Vec<String> = Vec::new();
+        for pk in packs
+            .iter()
+            .filter(|pk| pk.filename.starts_with(&format!("{artifact_dir}/")))
+        {
+            if !versions.contains(&pk.version) && !pk.version.is_empty() {
+                versions.push(pk.version.clone());
+            }
+        }
+        versions.sort();
+        if versions.is_empty() {
+            return (StatusCode::NOT_FOUND, "no maven metadata").into_response();
+        }
+        let segs: Vec<&str> = artifact_dir.split('/').collect();
+        let artifact_id = segs.last().cloned().unwrap_or("");
+        let group_id = segs[..segs.len().saturating_sub(1)].join(".");
+        let versions_xml: String = versions
+            .iter()
+            .map(|v| format!("<version>{}</version>", weld_web::esc(v)))
+            .collect();
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata><groupId>{}</groupId><artifactId>{}</artifactId><versioning><versions>{}</versions><lastUpdated>20261219000000</lastUpdated></versioning></metadata>",
+            weld_web::esc(&group_id),
+            weld_web::esc(artifact_id),
+            versions_xml
+        );
+        return ([(header::CONTENT_TYPE, "application/xml")], xml).into_response();
+    }
+    // Checksum sidecars generated from the stored file.
+    for (suffix, is_sha1) in [(".sha1", true), (".md5", false)] {
+        if let Some(base) = path.strip_suffix(suffix) {
+            let pack = {
+                let db = s.db.lock().unwrap();
+                db.pack_by_filename(p.id, base).ok().flatten()
+            };
+            let Some(pack) = pack else {
+                return (StatusCode::NOT_FOUND, "file not found").into_response();
+            };
+            let Ok(bytes) = std::fs::read(blob_path(&s.data_dir, p.id, &pack.blob_sha256)) else {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "blob missing").into_response();
+            };
+            let digest = if is_sha1 {
+                use sha1::Digest as _;
+                let mut h = sha1::Sha1::new();
+                h.update(&bytes);
+                h.finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            } else {
+                use md5::Digest as _;
+                let mut h = md5::Md5::new();
+                h.update(&bytes);
+                h.finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            };
+            return ([(header::CONTENT_TYPE, "text/plain")], digest).into_response();
+        }
+    }
+    let pack = {
+        let db = s.db.lock().unwrap();
+        db.pack_by_filename(p.id, &path).ok().flatten()
+    };
+    let Some(pack) = pack else {
+        return (StatusCode::NOT_FOUND, "artifact not found").into_response();
+    };
+    match std::fs::read(blob_path(&s.data_dir, p.id, &pack.blob_sha256)) {
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            Bytes::from(bytes),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -4758,6 +4879,7 @@ fn router(state: AppState) -> Router {
         )
         .route("/~packages", get(packs_global))
         .route("/~packages/npm/{name}", get(npm_index))
+        .route("/~packages/maven/{name}/{*path}", any(maven_handler))
         .route("/~packages/pypi/{name}", get(pypi_index))
         .route("/projects/{name}/~packages", get(packs_list))
         .route("/projects/{name}/~packages/form", post(pack_form))

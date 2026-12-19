@@ -28,3 +28,5 @@ futures-util = "0.3"
 ureq = { version = "2", features = ["json"] }
 pulldown-cmark = "0.12"
 ammonia = "4"
+sha1 = "0.10"
+md-5 = "0.10"
