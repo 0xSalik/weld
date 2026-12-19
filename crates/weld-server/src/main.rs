@@ -4193,6 +4193,97 @@ fn basic_auth_user(state: &AppState, headers: &HeaderMap) -> Option<weld_db::Use
 /// Git smart-HTTP transport via `git http-backend` (CGI).
 /// Clone URL: http://<host>/projects/<name>.git
 /// Upload-pack is public-read; receive-pack requires session or Basic auth.
+fn lfs_path(data_dir: &std::path::Path, oid: &str) -> Option<PathBuf> {
+    if oid.len() != 64 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(data_dir.join("lfs").join(oid))
+}
+
+/// Minimal Git LFS basic-transfer API: batch negotiation, object PUT/GET.
+/// Uploads require session/Basic auth; downloads are public-read.
+async fn lfs_dispatch(
+    s: AppState,
+    headers: HeaderMap,
+    mut req: Request<Body>,
+    p: &weld_db::Project,
+    sub: &str,
+) -> Response {
+    let method = req.method().clone();
+    let authed = current_user(&s, &headers).is_some() || basic_auth_user(&s, &headers).is_some();
+    // Batch endpoint: POST info/lfs/objects/batch
+    if sub == "info/lfs/objects/batch" {
+        let body: Bytes = axum::body::to_bytes(std::mem::take(req.body_mut()), 16 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let req_json: serde_json::Value =
+            serde_json::from_slice(&body).unwrap_or(serde_json::json!({}));
+        let operation = req_json["operation"]
+            .as_str()
+            .unwrap_or("download")
+            .to_string();
+        let objects = req_json["objects"].as_array().cloned().unwrap_or_default();
+        let mut out_objects = Vec::new();
+        for obj in &objects {
+            let oid = obj["oid"].as_str().unwrap_or_default().to_string();
+            let size = obj["size"].as_i64().unwrap_or(0);
+            let exists = lfs_path(&s.data_dir, &oid)
+                .map(|path| path.exists())
+                .unwrap_or(false);
+            let href = format!("/projects/{}.git/info/lfs/objects/{oid}", p.path);
+            if operation == "upload" {
+                if exists {
+                    out_objects.push(serde_json::json!({"oid": oid, "size": size}));
+                } else {
+                    out_objects.push(serde_json::json!({"oid": oid, "size": size, "actions": {"upload": {"href": href, "header": {}}}}));
+                }
+            } else if exists {
+                out_objects.push(serde_json::json!({"oid": oid, "size": size, "actions": {"download": {"href": href, "header": {}}}}));
+            } else {
+                out_objects.push(serde_json::json!({"oid": oid, "size": size, "error": {"code": 404, "message": "object not found"}}));
+            }
+        }
+        return axum::Json(serde_json::json!({"transfer": "basic", "objects": out_objects}))
+            .into_response();
+    }
+    // Object upload/download: info/lfs/objects/<oid>
+    if let Some(oid) = sub.strip_prefix("info/lfs/objects/") {
+        let Some(path) = lfs_path(&s.data_dir, oid) else {
+            return (StatusCode::BAD_REQUEST, "invalid oid").into_response();
+        };
+        if method == axum::http::Method::PUT {
+            if !authed {
+                return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+            }
+            let body: Bytes =
+                axum::body::to_bytes(std::mem::take(req.body_mut()), 512 * 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+            if sha256_hex(&body) != oid {
+                return (StatusCode::UNPROCESSABLE_ENTITY, "digest mismatch").into_response();
+            }
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            return match std::fs::write(&path, &body) {
+                Ok(()) => StatusCode::OK.into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            };
+        }
+        if method == axum::http::Method::GET {
+            return match std::fs::read(&path) {
+                Ok(bytes) => (
+                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                    Bytes::from(bytes),
+                )
+                    .into_response(),
+                Err(_) => (StatusCode::NOT_FOUND, "object not found").into_response(),
+            };
+        }
+    }
+    (StatusCode::NOT_FOUND, "lfs endpoint not found").into_response()
+}
+
 async fn git_fallback(
     State(s): State<AppState>,
     uri: Uri,
@@ -4215,6 +4306,9 @@ async fn git_fallback(
         Some(p) => p,
         None => return (StatusCode::NOT_FOUND, "project not found").into_response(),
     };
+    if sub.starts_with("info/lfs") {
+        return lfs_dispatch(s, headers, req, &p, sub).await;
+    }
     let query = uri.query().unwrap_or("");
     let needs_auth = sub.contains("receive-pack") || query.contains("git-receive-pack");
     let user = current_user(&s, &headers).or_else(|| basic_auth_user(&s, &headers));
