@@ -29,5 +29,6 @@ ureq = { version = "2", features = ["json"] }
 pulldown-cmark = "0.12"
 ammonia = "4"
 sha1 = "0.10"
+flate2 = "1"
 md-5 = "0.10"
 russh = "0.66"

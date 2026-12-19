@@ -6,7 +6,7 @@ use axum::{
     extract::{Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{any, get, post},
+    routing::{any, get, post, put},
     Form, Router,
 };
 use serde::Deserialize;
@@ -4796,6 +4796,250 @@ async fn upload_file(
     }
 }
 
+fn u16le(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+}
+fn u32le(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([
+        *b.get(off)?,
+        *b.get(off + 1)?,
+        *b.get(off + 2)?,
+        *b.get(off + 3)?,
+    ]))
+}
+
+/// Extract (id, version) from a .nupkg (zip) by reading its .nuspec entry.
+fn parse_nupkg(bytes: &[u8]) -> Option<(String, String)> {
+    use std::io::Read as _;
+    // Find End of Central Directory.
+    let mut eocd = None;
+    let start = bytes.len().saturating_sub(65557);
+    for i in (start..bytes.len().saturating_sub(21)).rev() {
+        if bytes.get(i..i + 4) == Some(b"PK\x05\x06") {
+            eocd = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd?;
+    let count = u16le(bytes, eocd + 10)? as usize;
+    let cd_off = u32le(bytes, eocd + 16)? as usize;
+    let mut pos = cd_off;
+    for _ in 0..count {
+        if bytes.get(pos..pos + 4)? != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16le(bytes, pos + 10)?;
+        let comp_size = u32le(bytes, pos + 20)? as usize;
+        let name_len = u16le(bytes, pos + 28)? as usize;
+        let extra_len = u16le(bytes, pos + 30)? as usize;
+        let comment_len = u16le(bytes, pos + 32)? as usize;
+        let local_off = u32le(bytes, pos + 42)? as usize;
+        let name = String::from_utf8_lossy(bytes.get(pos + 46..pos + 46 + name_len)?).into_owned();
+        if name.to_ascii_lowercase().ends_with(".nuspec") {
+            // Local header -> data offset.
+            let lname = u16le(bytes, local_off + 26)? as usize;
+            let lextra = u16le(bytes, local_off + 28)? as usize;
+            let data_off = local_off + 30 + lname + lextra;
+            let data = bytes.get(data_off..data_off + comp_size)?;
+            let content: Vec<u8> = if method == 0 {
+                data.to_vec()
+            } else if method == 8 {
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(data)
+                    .read_to_end(&mut out)
+                    .ok()?;
+                out
+            } else {
+                return None;
+            };
+            let xml = String::from_utf8_lossy(&content).into_owned();
+            let extract = |tag: &str| -> Option<String> {
+                let open = format!("<{tag}>");
+                let close = format!("</{tag}>");
+                let s = xml.find(&open)? + open.len();
+                let e = xml[s..].find(&close)? + s;
+                Some(xml[s..e].trim().to_string())
+            };
+            return Some((extract("id")?, extract("version")?));
+        }
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    None
+}
+
+fn request_base(headers: &HeaderMap) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost:6610");
+    format!("http://{host}")
+}
+
+async fn nuget_index(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let base = request_base(&headers);
+    axum::Json(serde_json::json!({
+        "version": "3.0.0",
+        "resources": [
+            {"@id": format!("{base}/nuget/{}/push", p.path), "@type": "PackagePublish/2.0.0"},
+            {"@id": format!("{base}/nuget/{}/v3-flatcontainer/", p.path), "@type": "PackageBaseAddress/3.0.0"},
+            {"@id": format!("{base}/nuget/{}/v3/registration/", p.path), "@type": "RegistrationsBaseUrl/3.0.0"}
+        ]
+    }))
+    .into_response()
+}
+
+async fn nuget_push(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    mut req: Request<Body>,
+) -> Response {
+    if current_user(&s, &headers).is_none() && basic_auth_user(&s, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let body: Bytes = axum::body::to_bytes(std::mem::take(req.body_mut()), 256 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let Some((id, version)) = parse_nupkg(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "could not parse .nuspec id/version from package",
+        )
+            .into_response();
+    };
+    let filename = format!(
+        "{}.{}.nupkg",
+        id.to_ascii_lowercase(),
+        version.to_ascii_lowercase()
+    );
+    match store_pack(
+        &s,
+        p.id,
+        "nuget",
+        &id.to_ascii_lowercase(),
+        &version,
+        &filename,
+        &body,
+    ) {
+        Ok(_) => StatusCode::CREATED.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn nuget_flat_index(
+    State(s): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let packs = {
+        let db = s.db.lock().unwrap();
+        db.list_packs(Some(p.id), Some("nuget"), Some(&id.to_ascii_lowercase()))
+            .unwrap_or_default()
+    };
+    let versions: Vec<String> = packs.iter().map(|pk| pk.version.clone()).collect();
+    axum::Json(serde_json::json!({"versions": versions})).into_response()
+}
+
+async fn nuget_download(
+    State(s): State<AppState>,
+    Path((name, id, version, file)): Path<(String, String, String, String)>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let pack = {
+        let db = s.db.lock().unwrap();
+        db.pack_by_filename(p.id, &file.to_ascii_lowercase())
+            .ok()
+            .flatten()
+    };
+    let Some(pack) = pack else {
+        let _ = (id, version);
+        return (StatusCode::NOT_FOUND, "package not found").into_response();
+    };
+    match std::fs::read(blob_path(&s.data_dir, p.id, &pack.blob_sha256)) {
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            Bytes::from(bytes),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn helm_push(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(qp): Query<PackParam>,
+    mut req: Request<Body>,
+) -> Response {
+    if current_user(&s, &headers).is_none() && basic_auth_user(&s, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let (Some(chart), Some(version)) = (&qp.name, &qp.version) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "name and version query parameters required",
+        )
+            .into_response();
+    };
+    let body: Bytes = axum::body::to_bytes(std::mem::take(req.body_mut()), 256 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let filename = format!("{chart}-{version}.tgz");
+    match store_pack(&s, p.id, "helm", chart, version, &filename, &body) {
+        Ok(_) => StatusCode::CREATED.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn helm_index(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let base = request_base(&headers);
+    let packs = {
+        let db = s.db.lock().unwrap();
+        db.list_packs(Some(p.id), Some("helm"), None)
+            .unwrap_or_default()
+    };
+    let mut entries = String::new();
+    for pk in &packs {
+        entries.push_str(&format!(
+            "- name: {}\n  version: {}\n  urls:\n  - {base}/projects/{}/~packages/{}\n  digest: {}\n",
+            pk.name, pk.version, p.path, weld_web::esc(&pk.filename), pk.blob_sha256
+        ));
+    }
+    let yaml = format!("apiVersion: v1\nentries:\n{entries}");
+    ([(header::CONTENT_TYPE, "application/yaml")], yaml).into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -5385,6 +5629,18 @@ fn router(state: AppState) -> Router {
         )
         .route("/projects/{name}/~compare", get(compare_page))
         .route("/projects/{name}/~upload", post(upload_file))
+        .route("/nuget/{name}/v3/index.json", get(nuget_index))
+        .route("/nuget/{name}/push", put(nuget_push))
+        .route(
+            "/nuget/{name}/v3-flatcontainer/{id}/index.json",
+            get(nuget_flat_index),
+        )
+        .route(
+            "/nuget/{name}/v3-flatcontainer/{id}/{version}/{file}",
+            get(nuget_download),
+        )
+        .route("/helm/{name}/api/charts", put(helm_push))
+        .route("/helm/{name}/index.yaml", get(helm_index))
         .route("/~code-search/text", get(code_search_text))
         .route("/~code-search/files", get(code_search_files))
         .route("/~code-search/symbols", get(code_search_symbols))

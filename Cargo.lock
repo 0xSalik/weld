@@ -3065,6 +3065,7 @@ version = "0.1.0"
 dependencies = [
  "ammonia",
  "axum",
+ "flate2",
  "futures-util",
  "md-5",
  "pulldown-cmark",
