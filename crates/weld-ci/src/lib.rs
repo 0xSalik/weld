@@ -675,15 +675,30 @@ fn run_kubernetes_job(
         Ok((_, out)) => return (false, format!("{log}kubectl apply failed: {out}")),
         Err(e) => return (false, format!("{log}{e}")),
     }
-    let wait = kubectl(
-        &[
-            "wait",
-            "--for=condition=complete",
-            &format!("job/{name}"),
-            "--timeout=900s",
-        ],
-        None,
-    );
+    // Poll job conditions: succeed on Complete, fail fast on Failed
+    // (kubectl wait --for=condition=complete alone would stall to timeout).
+    let wait = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        loop {
+            match kubectl(
+                &[
+                    "get",
+                    &format!("job/{name}"),
+                    "-o=jsonpath={.status.conditions[*].type}",
+                ],
+                None,
+            ) {
+                Ok((_, out)) if out.contains("Complete") => break Ok((true, out)),
+                Ok((_, out)) if out.contains("Failed") => break Ok((false, out)),
+                Ok(_) => {}
+                Err(e) => break Err(e),
+            }
+            if std::time::Instant::now() > deadline {
+                break Ok((false, "timed out waiting for job".to_string()));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+    };
     let logs = kubectl(&["logs", &format!("job/{name}")], None);
     if let Ok((_, out)) = logs {
         log.push_str(&out);

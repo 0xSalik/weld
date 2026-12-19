@@ -7,7 +7,7 @@
 
 **Weld** is a self-hosted Git platform written in Rust: Git hosting (HTTP + SSH),
 pull requests and code review, issues/Kanban/time tracking, CI/CD with agents,
-package registries, code search, workspaces with a browser terminal, wiki,
+package registries, code search, workspaces with a browser terminal (real PTY), wiki,
 and AI/MCP tooling — in **one standard build with no editions**, embedded
 SQLite by default, ~11 MB idle RAM, and a 0.1–0.5 s cold start.
 
@@ -47,7 +47,7 @@ existing pipelines and clients keep working.
 | **Agents** | Separate `weld-agent` binary: register → claim build → download archive → run locally → report log/status |
 | **Search** | Text (regex via `git grep`), files, symbols; trigram extraction helper; project stats with language bar; command palette (⌘K) |
 | **Packages** | Generic content-addressed blob store (sha256 dedup), Docker/OCI v2 (blob/manifest/tags with digest checks), Maven (metadata + sha1/md5 sidecars), NuGet v3 (push parses `.nuspec`), Helm repo, Cargo sparse index + real `cargo publish`, npm/PyPI indexes |
-| **Workspaces** | Per-branch clone workspaces with setup commands, start/stop/delete lifecycle, browser terminal over WebSocket |
+| **Workspaces** | Per-branch clone workspaces with setup commands, start/stop/delete lifecycle, browser terminal (real PTY) over WebSocket |
 | **AI** | OpenAI-compatible chat (`/~ai`) with a 3-round tool-calling loop over platform tools, MCP server (`POST /mcp`), `tod` CLI, shipped agent-skill docs in this repo's history notes |
 | **Platform** | Users/groups/admin, access tokens, TOTP 2FA, password reset (+SMTP), OIDC SSO (RS256-verified), SSH keys, GPG keys, notifications inbox, webhooks (HMAC-signed), audit log, cluster node registry + heartbeat, storage usage/quotas/cleanup, dashboards + gadgets |
 
@@ -240,6 +240,7 @@ All configuration is environment-driven; dynamic settings live in the DB.
 | `WELD_OIDC_REDIRECT_URI` | derived from `Host` | SSO callback override |
 | `WELD_SMTP_HOST` / `PORT` / `USER` / `PASS` / `FROM` | _(unset)_ | Password-reset email |
 | `WELD_SHOW_RESET_LINKS` | `0` | Dev-only: show reset links in the UI |
+| `WELD_CLONE_HOST` | `127.0.0.1` | Hostname pods use to clone repos (e.g. `host.docker.internal` for kind) |
 
 CLI: `weld [--data-dir DIR] [--port N]`, subcommands `check` and
 `import <old-site-projects-dir>` (imports bare repositories from a previous
@@ -333,16 +334,21 @@ re-running them is safe on existing databases.
 
 ## Known limitations
 
-- No RubyGems protocol; OCI uploads are monolithic (no chunked upload).
-- Kubernetes executor requires a reachable cluster and clones in-pod over
-  HTTP; sandbox/remote-host executors are not implemented (agent and
-  server-host semantics cover the common cases).
+- RubyGems and chunked OCI uploads are implemented; RubyGems *push* is
+  verified via standard multipart requests (old rubygems 3.0.3 clients
+  have a client-side multipart boundary bug); install/list verified with
+  the real `gem` client.
+- Kubernetes executor verified against a kind cluster (Job clones in-pod
+  over HTTP via `WELD_CLONE_HOST`); sandbox VMs are not implemented
+  (agent and server-host semantics cover the common cases).
 - Cluster support is a node registry + heartbeats (leader = first
   registered); git traffic proxying/replication between nodes is not built.
-- Workspaces run on the server host (server-shell provisioner); the
-  browser terminal is line-based (no PTY).
-- Service-desk email ingestion is an HTTP endpoint, not IMAP/POP3 polling;
-  outbound mail (reset) works over plain SMTP when configured.
+- Workspaces run on the server host (server-shell provisioner) with a
+  real PTY browser terminal (resize supported).
+- Service-desk ingestion works via IMAP polling (plain IMAP4, plus-addressing
+  routing) and the HTTP endpoint; outbound mail (reset) works over plain
+  SMTP when configured. IMAP client verified against a stub server;
+  Dovecot on macOS needs system users/groups this environment lacks.
 - Code search runs `git grep` per query (no persistent index) and symbol
   search is regex-based (no tree-sitter grammars).
 - CI: no matrix *services* sidecars, step-template *imports* from

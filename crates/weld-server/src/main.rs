@@ -180,10 +180,10 @@ struct LoginForm {
 
 async fn signup_form(State(s): State<AppState>, headers: HeaderMap) -> Html<String> {
     let user = current_user(&s, &headers);
-    Html(weld_web::page(
+    let _ = user;
+    Html(weld_web::page_auth(
         "Sign up",
-        user.as_ref().map(|u| u.name.as_str()),
-        "<div class='card'><h1>Sign up</h1><form method='post' action='/signup'>\
+        "<div class='card auth-card'><h1>Sign up</h1><form method='post' action='/signup'>\
 <div class='row'><label>Name</label><input name='name' required></div>\
 <div class='row'><label>Email</label><input name='email' type='email' required></div>\
 <div class='row'><label>Password</label><input name='password' type='password' required minlength='8'></div>\
@@ -230,11 +230,11 @@ async fn login_form(State(s): State<AppState>, headers: HeaderMap) -> Html<Strin
     } else {
         ""
     };
-    Html(weld_web::page(
+    let _ = user;
+    Html(weld_web::page_auth(
         "Sign in",
-        user.as_ref().map(|u| u.name.as_str()),
         &format!(
-            "<div class='card'><h1>Sign in</h1><form method='post' action='/login'>\
+            "<div class='card auth-card'><h1>Sign in</h1><form method='post' action='/login'>\
 <div class='row'><label>Name</label><input name='name' required></div>\
 <div class='row'><label>Password</label><input name='password' type='password' required></div>\
 <button>Sign in</button></form><p><a href='/signup'>Sign up</a> · <a href='/~password-reset'>Forgot password?</a></p>{sso_link}\
@@ -570,7 +570,7 @@ fn pull_row(project_path: &str, p: &weld_db::PullRequest) -> String {
         weld_web::esc(&p.title),
         weld_web::esc(&p.source_branch),
         weld_web::esc(&p.target_branch),
-        weld_web::esc(&p.state)
+        badge_html(&p.state)
     )
 }
 
@@ -1266,7 +1266,7 @@ async fn issues_list(
             i.number,
             weld_web::esc(&i.title),
             weld_web::esc(&i.labels),
-            weld_web::esc(&i.state)
+            badge_html(&i.state)
         ))
         .collect();
     let saved = match &user {
@@ -1635,7 +1635,7 @@ async fn boards_page(
                     .map(|st| format!("<option{}>{}</option>", if *st == state { " selected" } else { "" }, st))
                     .collect();
                 format!(
-                    "<div style='border:1px solid #36364F;border-radius:8px;padding:10px;margin:8px 0'>\
+                    "<div class='board-card'>\
 <a href='/projects/{}/~issues/{}'>#{} {}</a><div class='muted'>{}</div>\
 <form method='post' action='/projects/{}/~issues/{}/update'><input type='hidden' name='labels' value='{}'><input type='hidden' name='assignee' value=''><input type='hidden' name='iteration_id' value=''>\
 <select name='state'>{opts}</select><button>Move</button></form></div>",
@@ -1650,10 +1650,14 @@ async fn boards_page(
                 )
             })
             .collect();
-        cols.push_str(&format!("<div style='flex:1;min-width:200px;border-top:3px solid #3699FF;padding:8px'><h3>{}</h3>{cards}</div>", weld_web::esc(state)));
+        cols.push_str(&format!(
+            "<div class='board-col'><h3>{} <span class='dh-badge'>{}</span></h3>{cards}</div>",
+            weld_web::esc(state),
+            issues.iter().filter(|i| i.state == state).count()
+        ));
     }
     let body = format!(
-        "<div class='card'><h1>Boards — {}</h1><div style='display:flex;gap:12px;overflow-x:auto'>{cols}</div></div>",
+        "<div class='card'><h1>Boards — {}</h1><div class='board-wrap'>{cols}</div></div>",
         weld_web::esc(&p.path)
     );
     Html(weld_web::page(
@@ -2031,8 +2035,12 @@ fn spawn_server_build(state: AppState, build: weld_db::Build) {
                             .map(|pr| pr.path.clone())
                             .unwrap_or_default()
                     };
-                    let clone_url =
-                        format!("http://127.0.0.1:{}/projects/{}.git", state.port, proj_path);
+                    let clone_host = std::env::var("WELD_CLONE_HOST")
+                        .unwrap_or_else(|_| "127.0.0.1".to_string());
+                    let clone_url = format!(
+                        "http://{clone_host}:{}/projects/{}.git",
+                        state.port, proj_path
+                    );
                     let result = tokio::task::spawn_blocking(move || {
                         weld_ci::run_job_on_bare(
                             &bare2, &branch, &job, &arts, exec, number, &params, &templates,
@@ -2146,7 +2154,7 @@ async fn builds_list(
             b.number,
             weld_web::esc(&b.job_name),
             weld_web::esc(&b.branch),
-            weld_web::esc(&b.status),
+            status_dot_html(&b.status),
             weld_web::esc(&p.path),
             weld_web::esc(&b.job_name)
         ))
@@ -6199,10 +6207,9 @@ struct TotpCodeForm {
 }
 
 async fn login_2fa_form() -> Html<String> {
-    Html(weld_web::page(
+    Html(weld_web::page_auth(
         "Two-factor sign in",
-        None,
-        "<div class='card'><h1>Two-factor authentication</h1>\
+        "<div class='card auth-card'><h1>Two-factor authentication</h1>\
 <form method='post' action='/login/2fa'><div class='row'><label>Authenticator code</label><input name='code' required autocomplete='one-time-code'></div>\
 <button>Verify</button></form></div>",
     ))
@@ -6562,11 +6569,10 @@ struct TokenParam {
 
 async fn reset_form(Query(qp): Query<TokenParam>) -> Html<String> {
     let token = qp.token.clone().unwrap_or_default();
-    Html(weld_web::page(
+    Html(weld_web::page_auth(
         "Reset password",
-        None,
         &format!(
-            "<div class='card'><h1>Reset password</h1><form method='post' action='/~password-reset/consume'>\
+            "<div class='card auth-card'><h1>Reset password</h1><form method='post' action='/~password-reset/consume'>\
 <input type='hidden' name='token' value='{}'>\
 <div class='row'><label>New password (min 8 chars)</label><input name='new_password' type='password' required minlength='8'></div>\
 <button>Set new password</button></form></div>",
@@ -7718,7 +7724,11 @@ struct ParsedMail {
 /// Route a service-desk recipient: `servicedesk+<project-path>@domain`.
 fn imap_route_project(to_header: &str) -> Option<String> {
     for addr in to_header.split(',') {
-        let addr = addr.trim().trim_matches('<').trim_matches('>');
+        let addr = addr.trim();
+        let addr = match (addr.find('<'), addr.find('>')) {
+            (Some(a), Some(b)) if b > a => &addr[a + 1..b],
+            _ => addr.trim_matches('<').trim_matches('>'),
+        };
         let local = addr.split('@').next().unwrap_or("");
         if let Some(rest) = local.strip_prefix("servicedesk+") {
             return Some(rest.to_string());
@@ -7780,13 +7790,14 @@ fn parse_mail(raw: &str) -> ParsedMail {
     mail.from = get("from");
     mail.subject = get("subject");
     mail.to = get("to");
-    let ctype = get("content-type").to_ascii_lowercase();
+    let ctype_raw = get("content-type");
+    let ctype = ctype_raw.to_ascii_lowercase();
     let mut body = rest.clone();
     if ctype.contains("multipart/") {
-        if let Some(boundary) = ctype
+        if let Some(boundary) = ctype_raw
             .split("boundary=")
             .nth(1)
-            .map(|b| b.trim().trim_matches('"').to_string())
+            .map(|b| b.trim().trim_matches('"').trim_end_matches(';').to_string())
         {
             for part in rest.split(&format!("--{boundary}")) {
                 let (phead, pbody) = match part.split_once("\r\n\r\n") {
@@ -8597,6 +8608,36 @@ async fn gem_download(
             .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+/// Status pill (designs.here badge): colour by state name.
+fn badge_html(state: &str) -> String {
+    let cls = match state {
+        "success" | "merged" | "Released" => "dh-badge--green",
+        "failed" | "cancelled" => "dh-badge--red",
+        "running" | "queued" => "dh-badge--amber",
+        "open" | "Open" | "Committed" => "dh-badge--blue",
+        _ => "",
+    };
+    format!(
+        "<span class='dh-badge {}'>{}</span>",
+        cls,
+        weld_web::esc(state)
+    )
+}
+
+/// Status dot + label (designs.here status-dot) for build states.
+fn status_dot_html(state: &str) -> String {
+    let ds = match state {
+        "success" => "live",
+        "running" | "queued" => "wait",
+        "failed" | "cancelled" => "down",
+        _ => "off",
+    };
+    format!(
+        "<span class='dh-status' data-state='{ds}'>{}</span>",
+        weld_web::esc(state)
+    )
 }
 
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
