@@ -7,7 +7,8 @@ UI, Git over HTTP/SSH, CI/CD with a compatible `.onedev-buildspec.yml`.
 > Name: **Weld** (ADR-0000). The old `.onedev-buildspec.yml` filename
 > and old REST/`~` URL shapes are kept only as compatibility shims.
 
-Status: P0 recon done; P1 foundations in progress. See `docs/PROGRESS.md`
+Status: P0 done; P1 foundations landed (workspace, SQLite, auth, projects,
+UI shell, bare-repo creation). See `docs/PROGRESS.md`
 and the phased roadmap in `PROMPT.md` §12. Reference repo (read-only):
 `~/reference-server`. Specs live in `docs/spec/`, decisions in `docs/adr/`.
 
