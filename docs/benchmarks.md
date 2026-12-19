@@ -3,9 +3,9 @@
 Measured December 2026 on one Apple Silicon machine, loopback only,
 release builds, shortly after idle boot with one small project.
 
-## Weld vs the reference Java server (OneDev 17.2.12)
+## Weld vs OneDev 17.2.12 (Java)
 
-The Java numbers come from building OneDev from source
+The numbers for the Java server (OneDev) come from building it from source
 (`mvn -Pce -DskipTests package`, ~5 min) and running its embedded-HSQLDB
 demo configuration with default JVM settings. The Git workload is
 identical for both: a generated seed repo of 300 files (~8 MB worktree),

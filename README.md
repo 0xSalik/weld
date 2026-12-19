@@ -11,9 +11,10 @@ package registries, code search, workspaces with a browser terminal (real PTY), 
 and AI/MCP tooling — in **one standard build with no editions**, embedded
 SQLite by default, ~11 MB idle RAM, and a 0.1–0.5 s cold start.
 
-It is buildspec-compatible with `.onedev-buildspec.yml` files and keeps the
-`~` URL convention and REST shapes of the platform it was modelled on, so
-existing pipelines and clients keep working.
+Weld is a from-scratch Rust replacement for **OneDev** — the Java-based
+personal/small-team Git server. It is buildspec-compatible with
+`.onedev-buildspec.yml` files and keeps OneDev's `~` URL convention and
+REST shapes, so existing pipelines and clients keep working.
 
 ---
 
@@ -267,7 +268,7 @@ shortly after an idle boot with one small project. Java numbers are from the
 reference Java server (v17.2.12, built from source, embedded HSQLDB demo DB,
 default JVM settings).
 
-| Metric | Weld (Rust) | Reference Java server |
+| Metric | Weld (Rust) | OneDev 17.2.12 (Java) |
 |---|---|---|
 | Cold start to first HTTP 200 | **0.1–0.5 s** | 16.6 s |
 | Idle RSS | **~11 MB** (7.6 MB in an earlier run) | **708 MB** |
