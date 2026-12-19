@@ -13,6 +13,7 @@ pub const MIGRATION_0007: &str = include_str!("../migrations/0007_ai.sql");
 pub const MIGRATION_0008: &str = include_str!("../migrations/0008_features.sql");
 pub const MIGRATION_0009: &str = include_str!("../migrations/0009_protection.sql");
 pub const MIGRATION_0010: &str = include_str!("../migrations/0010_ssh.sql");
+pub const MIGRATION_0011: &str = include_str!("../migrations/0011_identity.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -20,6 +21,10 @@ pub struct User {
     pub name: String,
     pub email: String,
     pub pass_hash: String,
+    pub totp_secret: String,
+    pub totp_enabled: bool,
+    pub disabled: bool,
+    pub is_admin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -86,14 +91,48 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0010)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0011)
+            .map_err(|e| e.to_string())?;
+        self.ensure_column("users", "totp_secret", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("users", "totp_enabled", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("users", "disabled", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("users", "is_admin", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("code_comments", "line_text", "TEXT NOT NULL DEFAULT ''")
+    }
+
+    fn ensure_column(&self, table: &str, column: &str, def: &str) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| e.to_string())?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !cols.iter().any(|c| c == column) {
+            self.conn
+                .execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {def}"),
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn create_user(&self, name: &str, email: &str, pass_hash: &str) -> Result<User, String> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .unwrap_or(0);
+        let is_admin = count == 0;
         self.conn
             .execute(
-                "INSERT INTO users(name,email,pass_hash) VALUES(?1,?2,?3)",
-                params![name, email, pass_hash],
+                "INSERT INTO users(name,email,pass_hash,is_admin) VALUES(?1,?2,?3,?4)",
+                params![name, email, pass_hash, is_admin as i64],
             )
             .map_err(|e| e.to_string())?;
         let id = self.conn.last_insert_rowid();
@@ -102,13 +141,17 @@ impl Db {
             name: name.to_string(),
             email: email.to_string(),
             pass_hash: pass_hash.to_string(),
+            totp_secret: String::new(),
+            totp_enabled: false,
+            disabled: false,
+            is_admin,
         })
     }
 
     pub fn user_by_name(&self, name: &str) -> Result<Option<User>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id,name,email,pass_hash FROM users WHERE name=?1")
+            .prepare("SELECT id,name,email,pass_hash,totp_secret,totp_enabled,disabled,is_admin FROM users WHERE name=?1")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![name], |r| {
@@ -117,6 +160,10 @@ impl Db {
                     name: r.get(1)?,
                     email: r.get(2)?,
                     pass_hash: r.get(3)?,
+                    totp_secret: r.get(4)?,
+                    totp_enabled: r.get::<_, i64>(5)? != 0,
+                    disabled: r.get::<_, i64>(6)? != 0,
+                    is_admin: r.get::<_, i64>(7)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -129,7 +176,7 @@ impl Db {
     pub fn user_by_id(&self, id: i64) -> Result<Option<User>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id,name,email,pass_hash FROM users WHERE id=?1")
+            .prepare("SELECT id,name,email,pass_hash,totp_secret,totp_enabled,disabled,is_admin FROM users WHERE id=?1")
             .map_err(|e| e.to_string())?;
         let mut rows = stmt
             .query_map(params![id], |r| {
@@ -138,6 +185,10 @@ impl Db {
                     name: r.get(1)?,
                     email: r.get(2)?,
                     pass_hash: r.get(3)?,
+                    totp_secret: r.get(4)?,
+                    totp_enabled: r.get::<_, i64>(5)? != 0,
+                    disabled: r.get::<_, i64>(6)? != 0,
+                    is_admin: r.get::<_, i64>(7)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -161,7 +212,7 @@ impl Db {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT u.id,u.name,u.email,u.pass_hash FROM sessions s \
+                "SELECT u.id,u.name,u.email,u.pass_hash,u.totp_secret,u.totp_enabled,u.disabled,u.is_admin FROM sessions s \
                  JOIN users u ON u.id=s.user_id WHERE s.token=?1",
             )
             .map_err(|e| e.to_string())?;
@@ -172,6 +223,10 @@ impl Db {
                     name: r.get(1)?,
                     email: r.get(2)?,
                     pass_hash: r.get(3)?,
+                    totp_secret: r.get(4)?,
+                    totp_enabled: r.get::<_, i64>(5)? != 0,
+                    disabled: r.get::<_, i64>(6)? != 0,
+                    is_admin: r.get::<_, i64>(7)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -303,6 +358,7 @@ pub struct CodeComment {
     pub body: String,
     pub author_id: i64,
     pub resolved: bool,
+    pub line_text: String,
 }
 
 impl Db {
@@ -468,6 +524,7 @@ impl Db {
         }
         Ok(out)
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn add_code_comment(
         &self,
         project_id: i64,
@@ -476,8 +533,9 @@ impl Db {
         line: i64,
         body: &str,
         author_id: i64,
+        line_text: &str,
     ) -> Result<CodeComment, String> {
-        self.conn.execute("INSERT INTO code_comments(project_id,commit_oid,path,line_start,body,author_id) VALUES(?1,?2,?3,?4,?5,?6)", params![project_id, commit_oid, path, line, body, author_id]).map_err(|e| e.to_string())?;
+        self.conn.execute("INSERT INTO code_comments(project_id,commit_oid,path,line_start,body,author_id,line_text) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![project_id, commit_oid, path, line, body, author_id, line_text]).map_err(|e| e.to_string())?;
         Ok(CodeComment {
             id: self.conn.last_insert_rowid(),
             project_id,
@@ -487,10 +545,11 @@ impl Db {
             body: body.to_string(),
             author_id,
             resolved: false,
+            line_text: line_text.to_string(),
         })
     }
     pub fn list_code_comments(&self, project_id: i64) -> Result<Vec<CodeComment>, String> {
-        let mut stmt = self.conn.prepare("SELECT id,project_id,commit_oid,path,line_start,body,author_id,resolved FROM code_comments WHERE project_id=?1 ORDER BY id DESC").map_err(|e| e.to_string())?;
+        let mut stmt = self.conn.prepare("SELECT id,project_id,commit_oid,path,line_start,body,author_id,resolved,line_text FROM code_comments WHERE project_id=?1 ORDER BY id DESC").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![project_id], |r| {
                 Ok(CodeComment {
@@ -502,6 +561,7 @@ impl Db {
                     body: r.get(5)?,
                     author_id: r.get(6)?,
                     resolved: r.get::<_, i64>(7)? != 0,
+                    line_text: r.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1425,7 +1485,7 @@ impl Db {
             return Ok(None);
         };
         let normalized = format!("{algo} {blob}");
-        let mut stmt = self.conn.prepare("SELECT u.id,u.name,u.email,u.pass_hash FROM ssh_keys k JOIN users u ON u.id=k.user_id WHERE k.public_key LIKE ?1").map_err(|e| e.to_string())?;
+        let mut stmt = self.conn.prepare("SELECT u.id,u.name,u.email,u.pass_hash,u.totp_secret,u.totp_enabled,u.disabled,u.is_admin FROM ssh_keys k JOIN users u ON u.id=k.user_id WHERE k.public_key LIKE ?1").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![format!("{normalized}%")], |r| {
                 Ok(User {
@@ -1433,6 +1493,10 @@ impl Db {
                     name: r.get(1)?,
                     email: r.get(2)?,
                     pass_hash: r.get(3)?,
+                    totp_secret: r.get(4)?,
+                    totp_enabled: r.get::<_, i64>(5)? != 0,
+                    disabled: r.get::<_, i64>(6)? != 0,
+                    is_admin: r.get::<_, i64>(7)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1441,6 +1505,585 @@ impl Db {
             return Ok(Some(u));
         }
         Ok(None)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AccessToken {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Notification {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    pub link: String,
+    pub is_read: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Webhook {
+    pub id: i64,
+    pub project_id: i64,
+    pub name: String,
+    pub url: String,
+    pub events: String,
+    pub secret: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GpgKey {
+    pub id: i64,
+    pub user_id: i64,
+    pub label: String,
+    pub public_key: String,
+    pub fingerprint: String,
+}
+
+impl Db {
+    fn user_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
+        Ok(User {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            email: r.get(2)?,
+            pass_hash: r.get(3)?,
+            totp_secret: r.get(4)?,
+            totp_enabled: r.get::<_, i64>(5)? != 0,
+            disabled: r.get::<_, i64>(6)? != 0,
+            is_admin: r.get::<_, i64>(7)? != 0,
+        })
+    }
+    pub fn user_by_email(&self, email: &str) -> Result<Option<User>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,name,email,pass_hash,totp_secret,totp_enabled,disabled,is_admin FROM users WHERE email=?1").map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![email], Self::user_from_row)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn list_users(&self) -> Result<Vec<User>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,name,email,pass_hash,totp_secret,totp_enabled,disabled,is_admin FROM users ORDER BY id").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    email: r.get(2)?,
+                    pass_hash: r.get(3)?,
+                    totp_secret: r.get(4)?,
+                    totp_enabled: r.get::<_, i64>(5)? != 0,
+                    disabled: r.get::<_, i64>(6)? != 0,
+                    is_admin: r.get::<_, i64>(7)? != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn set_user_disabled(&self, id: i64, disabled: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE users SET disabled=?1 WHERE id=?2",
+                params![disabled as i64, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn set_user_password_hash(&self, id: i64, hash: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE users SET pass_hash=?1 WHERE id=?2",
+                params![hash, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn set_totp(&self, user_id: i64, secret: &str, enabled: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE users SET totp_secret=?1, totp_enabled=?2 WHERE id=?3",
+                params![secret, enabled as i64, user_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // Access tokens (hash only stored)
+    pub fn create_access_token(
+        &self,
+        user_id: i64,
+        name: &str,
+        token_hash: &str,
+    ) -> Result<AccessToken, String> {
+        self.conn
+            .execute(
+                "INSERT INTO access_tokens(user_id,name,token_hash) VALUES(?1,?2,?3)",
+                params![user_id, name, token_hash],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(AccessToken {
+            id: self.conn.last_insert_rowid(),
+            user_id,
+            name: name.to_string(),
+            created_at: String::new(),
+        })
+    }
+    pub fn list_access_tokens(&self, user_id: i64) -> Result<Vec<AccessToken>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id,user_id,name,created_at FROM access_tokens WHERE user_id=?1 ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(AccessToken {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    name: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn delete_access_token(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM access_tokens WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn user_by_access_token(&self, token_hash: &str) -> Result<Option<User>, String> {
+        let mut stmt = self.conn.prepare("SELECT u.id,u.name,u.email,u.pass_hash,u.totp_secret,u.totp_enabled,u.disabled,u.is_admin FROM access_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?1").map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![token_hash], Self::user_from_row)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => {
+                let u = r.map_err(|e| e.to_string())?;
+                let _ = self.conn.execute(
+                    "UPDATE access_tokens SET last_used_at=datetime('now') WHERE token_hash=?1",
+                    params![token_hash],
+                );
+                Ok(Some(u))
+            }
+            None => Ok(None),
+        }
+    }
+
+    // Pending tokens (password reset / 2fa challenge)
+    pub fn create_pending_token(
+        &self,
+        user_id: i64,
+        kind: &str,
+        token_hash: &str,
+        expires_unix: i64,
+    ) -> Result<(), String> {
+        self.conn.execute("INSERT INTO pending_tokens(user_id,kind,token_hash,expires_unix) VALUES(?1,?2,?3,?4)", params![user_id, kind, token_hash, expires_unix]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Look up a pending token's user without consuming it.
+    pub fn pending_user(
+        &self,
+        kind: &str,
+        token_hash: &str,
+        now_unix: i64,
+    ) -> Result<Option<i64>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT user_id,expires_unix FROM pending_tokens WHERE kind=?1 AND token_hash=?2 AND used=0")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![kind, token_hash], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => {
+                let (uid, expires) = r.map_err(|e| e.to_string())?;
+                if expires > 0 && now_unix > expires {
+                    return Ok(None);
+                }
+                Ok(Some(uid))
+            }
+            None => Ok(None),
+        }
+    }
+    pub fn consume_pending_token(
+        &self,
+        kind: &str,
+        token_hash: &str,
+        now_unix: i64,
+    ) -> Result<Option<i64>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,user_id,expires_unix FROM pending_tokens WHERE kind=?1 AND token_hash=?2 AND used=0").map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![kind, token_hash], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let found = match rows.next() {
+            Some(r) => Some(r.map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let Some((id, user_id, expires)) = found else {
+            return Ok(None);
+        };
+        if expires > 0 && now_unix > expires {
+            return Ok(None);
+        }
+        self.conn
+            .execute("UPDATE pending_tokens SET used=1 WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(Some(user_id))
+    }
+
+    // Notifications
+    pub fn notify(&self, user_id: i64, kind: &str, title: &str, link: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO notifications(user_id,kind,title,link) VALUES(?1,?2,?3,?4)",
+                params![user_id, kind, title, link],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn list_notifications(
+        &self,
+        user_id: i64,
+        unread_only: bool,
+    ) -> Result<Vec<Notification>, String> {
+        let sql = if unread_only {
+            "SELECT id,kind,title,link,is_read,created_at FROM notifications WHERE user_id=?1 AND is_read=0 ORDER BY id DESC LIMIT 100"
+        } else {
+            "SELECT id,kind,title,link,is_read,created_at FROM notifications WHERE user_id=?1 ORDER BY id DESC LIMIT 100"
+        };
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(Notification {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    title: r.get(2)?,
+                    link: r.get(3)?,
+                    is_read: r.get::<_, i64>(4)? != 0,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn mark_notifications_read(&self, user_id: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE notifications SET is_read=1 WHERE user_id=?1",
+                params![user_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn unread_notification_count(&self, user_id: i64) -> Result<i64, String> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM notifications WHERE user_id=?1 AND is_read=0",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    // Reactions (toggle same emoji off)
+    pub fn toggle_reaction(
+        &self,
+        kind: &str,
+        entity_id: i64,
+        user_id: i64,
+        emoji: &str,
+    ) -> Result<(), String> {
+        let exists: i64 = self.conn.query_row("SELECT COUNT(*) FROM reactions WHERE entity_kind=?1 AND entity_id=?2 AND user_id=?3 AND emoji=?4", params![kind, entity_id, user_id, emoji], |r| r.get(0)).unwrap_or(0);
+        if exists > 0 {
+            self.conn.execute("DELETE FROM reactions WHERE entity_kind=?1 AND entity_id=?2 AND user_id=?3 AND emoji=?4", params![kind, entity_id, user_id, emoji]).map_err(|e| e.to_string())?;
+        } else {
+            self.conn.execute("INSERT INTO reactions(entity_kind,entity_id,user_id,emoji) VALUES(?1,?2,?3,?4)", params![kind, entity_id, user_id, emoji]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    pub fn reaction_counts(
+        &self,
+        kind: &str,
+        entity_id: i64,
+    ) -> Result<Vec<(String, i64)>, String> {
+        let mut stmt = self.conn.prepare("SELECT emoji,COUNT(*) FROM reactions WHERE entity_kind=?1 AND entity_id=?2 GROUP BY emoji ORDER BY emoji").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![kind, entity_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    // Watches
+    pub fn toggle_watch(&self, kind: &str, entity_id: i64, user_id: i64) -> Result<bool, String> {
+        let exists: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM watches WHERE entity_kind=?1 AND entity_id=?2 AND user_id=?3",
+                params![kind, entity_id, user_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists > 0 {
+            self.conn
+                .execute(
+                    "DELETE FROM watches WHERE entity_kind=?1 AND entity_id=?2 AND user_id=?3",
+                    params![kind, entity_id, user_id],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(false)
+        } else {
+            self.conn
+                .execute(
+                    "INSERT INTO watches(entity_kind,entity_id,user_id) VALUES(?1,?2,?3)",
+                    params![kind, entity_id, user_id],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+    }
+    pub fn is_watching(&self, kind: &str, entity_id: i64, user_id: i64) -> Result<bool, String> {
+        let c: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM watches WHERE entity_kind=?1 AND entity_id=?2 AND user_id=?3",
+                params![kind, entity_id, user_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(c > 0)
+    }
+    pub fn watchers(&self, kind: &str, entity_id: i64) -> Result<Vec<i64>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT user_id FROM watches WHERE entity_kind=?1 AND entity_id=?2")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![kind, entity_id], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    // Webhooks
+    pub fn create_webhook(
+        &self,
+        project_id: i64,
+        name: &str,
+        url: &str,
+        events: &str,
+        secret: &str,
+    ) -> Result<Webhook, String> {
+        self.conn
+            .execute(
+                "INSERT INTO webhooks(project_id,name,url,events,secret) VALUES(?1,?2,?3,?4,?5)",
+                params![project_id, name, url, events, secret],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Webhook {
+            id: self.conn.last_insert_rowid(),
+            project_id,
+            name: name.to_string(),
+            url: url.to_string(),
+            events: events.to_string(),
+            secret: secret.to_string(),
+        })
+    }
+    pub fn list_webhooks(&self, project_id: i64) -> Result<Vec<Webhook>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,name,url,events,secret FROM webhooks WHERE project_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                Ok(Webhook {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    name: r.get(2)?,
+                    url: r.get(3)?,
+                    events: r.get(4)?,
+                    secret: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn delete_webhook(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM webhooks WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // GPG keys
+    pub fn add_gpg_key(
+        &self,
+        user_id: i64,
+        label: &str,
+        public_key: &str,
+        fingerprint: &str,
+    ) -> Result<GpgKey, String> {
+        self.conn
+            .execute(
+                "INSERT INTO gpg_keys(user_id,label,public_key,fingerprint) VALUES(?1,?2,?3,?4)",
+                params![user_id, label, public_key, fingerprint],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(GpgKey {
+            id: self.conn.last_insert_rowid(),
+            user_id,
+            label: label.to_string(),
+            public_key: public_key.to_string(),
+            fingerprint: fingerprint.to_string(),
+        })
+    }
+    pub fn list_gpg_keys(&self, user_id: i64) -> Result<Vec<GpgKey>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,user_id,label,public_key,fingerprint FROM gpg_keys WHERE user_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(GpgKey {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    label: r.get(2)?,
+                    public_key: r.get(3)?,
+                    fingerprint: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn delete_gpg_key(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM gpg_keys WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // Groups
+    pub fn create_group(&self, name: &str) -> Result<i64, String> {
+        self.conn
+            .execute("INSERT INTO groups(name) VALUES(?1)", params![name])
+            .map_err(|e| e.to_string())?;
+        Ok(self.conn.last_insert_rowid())
+    }
+    pub fn list_groups(&self) -> Result<Vec<(i64, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,name FROM groups ORDER BY name")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn add_group_member(&self, group_id: i64, user_id: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO group_members(group_id,user_id) VALUES(?1,?2)",
+                params![group_id, user_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn group_members(&self, group_id: i64) -> Result<Vec<String>, String> {
+        let mut stmt = self.conn.prepare("SELECT u.name FROM group_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=?1 ORDER BY u.name").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![group_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    // Last-commit-per-path cache
+    pub fn last_commit_cache_get(
+        &self,
+        project_id: i64,
+        head_oid: &str,
+    ) -> Result<Vec<(String, String, String, String)>, String> {
+        let mut stmt = self.conn.prepare("SELECT path,author,message,committed_at FROM last_commit_cache WHERE project_id=?1 AND head_oid=?2").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![project_id, head_oid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn last_commit_cache_put(
+        &self,
+        project_id: i64,
+        head_oid: &str,
+        rows_data: &[(String, String, String, String)],
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM last_commit_cache WHERE project_id=?1 AND head_oid!=?2",
+                params![project_id, head_oid],
+            )
+            .ok();
+        for (path, author, message, at) in rows_data {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO last_commit_cache(project_id,head_oid,path,author,message,committed_at) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![project_id, head_oid, path, author, message, at],
+            ).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 

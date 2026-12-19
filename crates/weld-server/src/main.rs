@@ -70,7 +70,23 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
 
 fn current_user(state: &AppState, headers: &HeaderMap) -> Option<weld_db::User> {
     let token = cookie_token(headers)?;
-    state.db.lock().ok()?.user_by_session(&token).ok()?
+    let user = state.db.lock().ok()?.user_by_session(&token).ok()??;
+    if user.disabled {
+        return None;
+    }
+    Some(user)
+}
+
+fn totp_from_secret(secret_b32: &str) -> Option<totp_rs::TOTP> {
+    let bytes = totp_rs::Secret::Encoded(secret_b32.to_string()).to_bytes().ok()?;
+    totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, bytes, None, String::new()).ok()
+}
+
+fn totp_verify(secret_b32: &str, code: &str) -> bool {
+    let Some(totp) = totp_from_secret(secret_b32) else {
+        return false;
+    };
+    totp.check_current(code.trim()).unwrap_or(false)
 }
 
 fn session_redirect(token: &str, loc: &str) -> Response {
@@ -204,7 +220,8 @@ async fn login_form(State(s): State<AppState>, headers: HeaderMap) -> Html<Strin
         "<div class='card'><h1>Sign in</h1><form method='post' action='/login'>\
 <div class='row'><label>Name</label><input name='name' required></div>\
 <div class='row'><label>Password</label><input name='password' type='password' required></div>\
-<button>Sign in</button></form><p><a href='/signup'>Sign up</a></p></div>",
+<button>Sign in</button></form><p><a href='/signup'>Sign up</a> · <a href='/~password-reset'>Forgot password?</a></p>\
+<form method='post' action='/~password-reset/request'><div class='row'><label>Reset by email</label><input name='email' type='email' placeholder='you@example.com'></div><button class='ghost'>Email reset link</button></form></div>",
     ))
 }
 
@@ -218,9 +235,29 @@ async fn login(
         db.user_by_name(&f.name).ok().flatten()
     };
     let user = match found {
-        Some(u) if weld_auth::verify_password(&f.password, &u.pass_hash) => u,
+        Some(u) if !u.disabled && weld_auth::verify_password(&f.password, &u.pass_hash) => u,
         _ => return err_page(&s, &headers, "Invalid name or password.").into_response(),
     };
+    if user.totp_enabled && !user.totp_secret.is_empty() {
+        // Second factor required: park a short-lived pending token in a cookie.
+        let pending = weld_auth::new_token();
+        let now = s.db.lock().unwrap().now_unix();
+        let _ = s.db.lock().unwrap().create_pending_token(
+            user.id,
+            "2fa",
+            &sha256_hex(pending.as_bytes()),
+            now + 600,
+        );
+        let cookie = format!("weld_2fa_pending={pending}; HttpOnly; Path=/; SameSite=Lax");
+        return (
+            StatusCode::SEE_OTHER,
+            [
+                (header::LOCATION, "/login/2fa".to_string()),
+                (header::SET_COOKIE, cookie),
+            ],
+        )
+            .into_response();
+    }
     let token = weld_auth::new_token();
     {
         let db = s.db.lock().unwrap();
@@ -873,6 +910,17 @@ async fn code_comment_create(
     };
     let bare = weld_git::bare_path(&s.data_dir, p.id);
     let oid = weld_git::head_oid(&bare);
+    // Snapshot the commented line so it can be remapped through later commits.
+    let line_text = weld_git::show_file(&bare, "HEAD", f.path.trim())
+        .map(|content| {
+            content
+                .lines()
+                .nth(f.line_start.saturating_sub(1) as usize)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default();
     let _ = s.db.lock().unwrap().add_code_comment(
         p.id,
         &oid,
@@ -880,6 +928,7 @@ async fn code_comment_create(
         f.line_start,
         &f.body,
         user.id,
+        &line_text,
     );
     Redirect::to(&format!("/projects/{}/~code-comments", p.path)).into_response()
 }
@@ -4515,7 +4564,7 @@ async fn profile_page(State(s): State<AppState>, headers: HeaderMap) -> Response
             k.id
         ))
         .collect();
-    let body = format!(
+    let mut body = format!(
         "<div class='card'><h1>Profile — {}</h1><p class='muted'>{}</p>\
 <h2>SSH keys</h2><p>Git over SSH: <code>ssh://git@&lt;host&gt;:6611/&lt;project&gt;.git</code> (clone/push with a key registered here).</p>\
 <form method='post' action='/~profile/ssh-keys'>\
@@ -4526,6 +4575,59 @@ async fn profile_page(State(s): State<AppState>, headers: HeaderMap) -> Response
         weld_web::esc(&user.name),
         weld_web::esc(&user.email)
     );
+    // Access tokens
+    let tokens = {
+        let db = s.db.lock().unwrap();
+        db.list_access_tokens(user.id).unwrap_or_default()
+    };
+    let token_rows: String = tokens
+        .iter()
+        .map(|t| format!(
+            "<tr><td>{}</td><td>{}</td><td><form method='post' action='/~profile/tokens/{}/delete'><button class='ghost'>Revoke</button></form></td></tr>",
+            weld_web::esc(&t.name),
+            weld_web::esc(&t.created_at),
+            t.id
+        ))
+        .collect();
+    body.push_str(&format!(
+        "<div class='card'><h2>Access tokens</h2>\
+<form method='post' action='/~profile/tokens'><input name='name' placeholder='token name' required> <button>Create token</button></form>\
+<table><thead><tr><th>Name</th><th>Created</th><th></th></tr></thead><tbody>{token_rows}</tbody></table></div>"
+    ));
+    // Two-factor authentication
+    if user.totp_enabled {
+        body.push_str(
+            "<div class='card'><h2>Two-factor authentication</h2><p>Enabled.</p>\
+<form method='post' action='/~profile/totp/disable'><div class='row'><label>Authenticator code to disable</label><input name='code' required></div><button>Disable 2FA</button></form></div>",
+        );
+    } else {
+        body.push_str(
+            "<div class='card'><h2>Two-factor authentication</h2><p>Not enabled.</p>\
+<form method='post' action='/~profile/totp/setup'><button>Set up 2FA</button></form></div>",
+        );
+    }
+    // GPG keys
+    let gpg_keys = {
+        let db = s.db.lock().unwrap();
+        db.list_gpg_keys(user.id).unwrap_or_default()
+    };
+    let gpg_rows: String = gpg_keys
+        .iter()
+        .map(|k| format!(
+            "<tr><td>{}</td><td><code>{}</code></td><td><form method='post' action='/~profile/gpg/{}/delete'><button class='ghost'>Delete</button></form></td></tr>",
+            weld_web::esc(&k.label),
+            weld_web::esc(&k.fingerprint),
+            k.id
+        ))
+        .collect();
+    body.push_str(&format!(
+        "<div class='card'><h2>GPG keys</h2><p class='muted'>Used to verify your signed commits.</p>\
+<form method='post' action='/~profile/gpg'>\
+<div class='row'><label>Label</label><input name='label'></div>\
+<div class='row'><label>Public key (armored)</label><textarea name='public_key' rows='6' required></textarea></div>\
+<button>Add GPG key</button></form>\
+<table><thead><tr><th>Label</th><th>Fingerprint</th><th></th></tr></thead><tbody>{gpg_rows}</tbody></table></div>"
+    ));
     Html(weld_web::page("Profile", Some(&user.name), &body)).into_response()
 }
 
@@ -5591,6 +5693,429 @@ async fn cron_loop(state: AppState) {
     }
 }
 
+fn pending_cookie(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        if let Some(v) = part.trim().strip_prefix("weld_2fa_pending=") {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct TotpCodeForm {
+    code: String,
+}
+
+async fn login_2fa_form() -> Html<String> {
+    Html(weld_web::page(
+        "Two-factor sign in",
+        None,
+        "<div class='card'><h1>Two-factor authentication</h1>\
+<form method='post' action='/login/2fa'><div class='row'><label>Authenticator code</label><input name='code' required autocomplete='one-time-code'></div>\
+<button>Verify</button></form></div>",
+    ))
+}
+
+async fn login_2fa(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<TotpCodeForm>,
+) -> Response {
+    let Some(pending) = pending_cookie(&headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let hash = sha256_hex(pending.as_bytes());
+    let (uid, now) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.pending_user("2fa", &hash, db.now_unix()).ok().flatten(),
+            db.now_unix(),
+        )
+    };
+    let Some(uid) = uid else {
+        return err_page(&s, &headers, "Two-factor session expired; sign in again.")
+            .into_response();
+    };
+    let user = {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(uid).ok().flatten()
+    };
+    let Some(user) = user else {
+        return Redirect::to("/login").into_response();
+    };
+    if !totp_verify(&user.totp_secret, &f.code) {
+        return err_page(&s, &headers, "Invalid authenticator code.").into_response();
+    }
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .consume_pending_token("2fa", &hash, now);
+    let token = weld_auth::new_token();
+    let _ = s.db.lock().unwrap().create_session(&token, user.id);
+    let mut resp = StatusCode::SEE_OTHER.into_response();
+    resp.headers_mut().insert(
+        header::LOCATION,
+        axum::http::HeaderValue::from_static("/"),
+    );
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        axum::http::HeaderValue::from_str(&format!(
+            "weld_session={token}; HttpOnly; Path=/; SameSite=Lax"
+        ))
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("weld_session=; Path=/")),
+    );
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        axum::http::HeaderValue::from_static("weld_2fa_pending=; HttpOnly; Path=/; Max-Age=0"),
+    );
+    resp
+}
+
+async fn token_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<NameForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let plain = format!("weld_{}", weld_auth::new_token());
+    let _ = s.db.lock().unwrap().create_access_token(
+        user.id,
+        f.name.trim(),
+        &sha256_hex(plain.as_bytes()),
+    );
+    let body = format!(
+        "<div class='card'><h1>Access token created</h1><p>Copy it now — it will not be shown again:</p><pre>{}</pre><p>Use as <code>Authorization: Bearer &lt;token&gt;</code> or as the git/API password.</p><p><a href='/~profile'>Profile</a></p></div>",
+        weld_web::esc(&plain)
+    );
+    Html(weld_web::page("Access token", Some(&user.name), &body)).into_response()
+}
+
+async fn token_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let _ = s.db.lock().unwrap().delete_access_token(id);
+    Redirect::to("/~profile").into_response()
+}
+
+async fn totp_setup(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let secret = match totp_rs::Secret::generate_secret().to_encoded() {
+        totp_rs::Secret::Encoded(s) => s,
+        totp_rs::Secret::Raw(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
+    };
+    let _ = s.db.lock().unwrap().set_totp(user.id, &secret, false);
+    let url = format!(
+        "otpauth://totp/Weld:{}?secret={}&issuer=Weld&algorithm=SHA1&digits=6&period=30",
+        user.name.replace(' ', "%20"),
+        secret
+    );
+    let body = format!(
+        "<div class='card'><h1>Set up two-factor authentication</h1>\
+<p>Secret: <code>{}</code></p><p>Or scan: <code>{}</code></p>\
+<form method='post' action='/~profile/totp/enable'><div class='row'><label>Code from your authenticator</label><input name='code' required></div><button>Enable 2FA</button></form></div>",
+        weld_web::esc(&secret),
+        weld_web::esc(&url)
+    );
+    Html(weld_web::page("2FA setup", Some(&user.name), &body)).into_response()
+}
+
+async fn totp_enable(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<TotpCodeForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let stored = {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(user.id).ok().flatten()
+    };
+    let Some(stored) = stored else {
+        return Redirect::to("/login").into_response();
+    };
+    if totp_verify(&stored.totp_secret, &f.code) {
+        let _ =
+            s.db.lock()
+                .unwrap()
+                .set_totp(user.id, &stored.totp_secret, true);
+        Redirect::to("/~profile").into_response()
+    } else {
+        err_page(&s, &headers, "Invalid code; 2FA not enabled.").into_response()
+    }
+}
+
+async fn totp_disable(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<TotpCodeForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    if totp_verify(&user.totp_secret, &f.code) {
+        let _ = s.db.lock().unwrap().set_totp(user.id, "", false);
+        Redirect::to("/~profile").into_response()
+    } else {
+        err_page(&s, &headers, "Invalid code; 2FA still enabled.").into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct GpgForm {
+    label: String,
+    public_key: String,
+}
+
+fn gpg_fingerprint(armored: &str) -> String {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let home = std::env::temp_dir().join(format!("weld-gpg-{}-{nonce}", std::process::id()));
+    let _ = std::fs::create_dir_all(&home);
+    let _ = std::process::Command::new("chmod")
+        .arg("700")
+        .arg(&home)
+        .status();
+    let mut fp = String::new();
+    if let Ok(mut child) = std::process::Command::new("gpg")
+        .env("GNUPGHOME", &home)
+        .args([
+            "--batch",
+            "--import-options",
+            "show-only",
+            "--import",
+            "--with-colons",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        use std::io::Write as _;
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(armored.as_bytes());
+        }
+        if let Ok(out) = child.wait_with_output() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let parts: Vec<&str> = line.split(':').collect();
+                if parts.first() == Some(&"fpr") && parts.len() > 9 {
+                    fp = parts[9].to_string();
+                    break;
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&home);
+    fp
+}
+
+async fn gpg_add(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<GpgForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let fp = gpg_fingerprint(&f.public_key);
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .add_gpg_key(user.id, f.label.trim(), f.public_key.trim(), &fp);
+    Redirect::to("/~profile").into_response()
+}
+
+async fn gpg_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let _ = s.db.lock().unwrap().delete_gpg_key(id);
+    Redirect::to("/~profile").into_response()
+}
+
+/// Minimal blocking SMTP sender (plain, optional AUTH LOGIN). Used for
+/// password-reset mail when WELD_SMTP_HOST is configured.
+fn smtp_read_line(reader: &mut std::io::BufReader<std::net::TcpStream>) -> Result<String, String> {
+    use std::io::BufRead as _;
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    Ok(line)
+}
+
+fn smtp_cmd(
+    stream: &mut std::net::TcpStream,
+    reader: &mut std::io::BufReader<std::net::TcpStream>,
+    s: &str,
+) -> Result<String, String> {
+    use std::io::Write as _;
+    stream.write_all(format!("{s}\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    smtp_read_line(reader)
+}
+
+/// Minimal blocking SMTP sender (plain, optional AUTH LOGIN). Used for
+/// password-reset mail when WELD_SMTP_HOST is configured.
+fn smtp_send(to: &str, subject: &str, body_text: &str) -> Result<(), String> {
+    let host = std::env::var("WELD_SMTP_HOST").unwrap_or_default();
+    if host.is_empty() {
+        return Err("smtp not configured".into());
+    }
+    let port: u16 = std::env::var("WELD_SMTP_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(587);
+    let from = std::env::var("WELD_SMTP_FROM").unwrap_or_else(|_| "weld@localhost".to_string());
+    let mut stream =
+        std::net::TcpStream::connect((host.as_str(), port)).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let mut reader =
+        std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let _ = smtp_read_line(&mut reader)?;
+    smtp_cmd(&mut stream, &mut reader, "EHLO weld")?;
+    let user = std::env::var("WELD_SMTP_USER").unwrap_or_default();
+    if !user.is_empty() {
+        let pass = std::env::var("WELD_SMTP_PASS").unwrap_or_default();
+        smtp_cmd(&mut stream, &mut reader, "AUTH LOGIN")?;
+        smtp_cmd(&mut stream, &mut reader, &b64_encode_std(user.as_bytes()))?;
+        smtp_cmd(&mut stream, &mut reader, &b64_encode_std(pass.as_bytes()))?;
+    }
+    smtp_cmd(&mut stream, &mut reader, &format!("MAIL FROM:<{from}>"))?;
+    smtp_cmd(&mut stream, &mut reader, &format!("RCPT TO:<{to}>"))?;
+    smtp_cmd(&mut stream, &mut reader, "DATA")?;
+    let msg = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{body_text}\r\n.\r\n");
+    use std::io::Write as _;
+    stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = smtp_read_line(&mut reader)?;
+    let _ = smtp_cmd(&mut stream, &mut reader, "QUIT");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ResetRequestForm {
+    email: String,
+}
+
+async fn reset_request(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<ResetRequestForm>,
+) -> Response {
+    let user = {
+        let db = s.db.lock().unwrap();
+        db.user_by_email(f.email.trim()).ok().flatten()
+    };
+    let mut dev_link: Option<String> = None;
+    if let Some(user) = user {
+        let plain = weld_auth::new_token();
+        let now = s.db.lock().unwrap().now_unix();
+        let _ = s.db.lock().unwrap().create_pending_token(
+            user.id,
+            "reset",
+            &sha256_hex(plain.as_bytes()),
+            now + 3600,
+        );
+        let link = format!("/~password-reset?token={plain}");
+        if std::env::var("WELD_SMTP_HOST")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        {
+            let to = f.email.trim().to_string();
+            let body = format!("Reset your Weld password (link valid 1 hour):\n\n{link}\n");
+            let _ =
+                tokio::task::spawn_blocking(move || smtp_send(&to, "Weld password reset", &body))
+                    .await;
+        } else if std::env::var("WELD_SHOW_RESET_LINKS")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            dev_link = Some(link);
+        }
+    }
+    let extra = dev_link
+        .map(|l| format!("<p>Dev mode — reset link: <a href='{l}'>{l}</a></p>"))
+        .unwrap_or_default();
+    let _ = current_user(&s, &headers);
+    Html(weld_web::page(
+        "Password reset",
+        None,
+        &format!("<div class='card'><h1>Password reset</h1><p>If an account with that email exists, a reset link has been sent.</p>{extra}<p><a href='/login'>Sign in</a></p></div>"),
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct TokenParam {
+    token: Option<String>,
+}
+
+async fn reset_form(Query(qp): Query<TokenParam>) -> Html<String> {
+    let token = qp.token.clone().unwrap_or_default();
+    Html(weld_web::page(
+        "Reset password",
+        None,
+        &format!(
+            "<div class='card'><h1>Reset password</h1><form method='post' action='/~password-reset/consume'>\
+<input type='hidden' name='token' value='{}'>\
+<div class='row'><label>New password (min 8 chars)</label><input name='new_password' type='password' required minlength='8'></div>\
+<button>Set new password</button></form></div>",
+            weld_web::esc(&token)
+        ),
+    ))
+}
+
+#[derive(Deserialize)]
+struct ResetConsumeForm {
+    token: String,
+    new_password: String,
+}
+
+async fn reset_consume(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<ResetConsumeForm>,
+) -> Response {
+    if f.new_password.len() < 8 {
+        return err_page(&s, &headers, "Password must be at least 8 characters.").into_response();
+    }
+    let hash = sha256_hex(f.token.trim().as_bytes());
+    let uid = {
+        let db = s.db.lock().unwrap();
+        db.consume_pending_token("reset", &hash, db.now_unix())
+            .ok()
+            .flatten()
+    };
+    let Some(uid) = uid else {
+        return err_page(&s, &headers, "Reset link invalid or expired.").into_response();
+    };
+    let new_hash = match weld_auth::hash_password(&f.new_password) {
+        Ok(h) => h,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let _ = s.db.lock().unwrap().set_user_password_hash(uid, &new_hash);
+    Redirect::to("/login").into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -5622,13 +6147,32 @@ fn b64_decode(input: &str) -> Option<Vec<u8>> {
 
 fn basic_auth_user(state: &AppState, headers: &HeaderMap) -> Option<weld_db::User> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let db = state.db.lock().ok()?;
+    // Bearer access token.
+    if let Some(token) = raw.strip_prefix("Bearer ") {
+        let user = db
+            .user_by_access_token(&sha256_hex(token.trim().as_bytes()))
+            .ok()??;
+        return if user.disabled { None } else { Some(user) };
+    }
     let encoded = raw.strip_prefix("Basic ")?;
     let decoded = b64_decode(encoded.trim())?;
     let text = String::from_utf8(decoded).ok()?;
     let (name, pass) = text.split_once(':')?;
-    let db = state.db.lock().ok()?;
-    let user = db.user_by_name(name).ok()??;
-    weld_auth::verify_password(pass, &user.pass_hash).then_some(user)
+    if let Some(user) = db.user_by_name(name).ok()? {
+        if !user.disabled && weld_auth::verify_password(pass, &user.pass_hash) {
+            return Some(user);
+        }
+    }
+    // Access token presented as the Basic password.
+    let user = db
+        .user_by_access_token(&sha256_hex(pass.as_bytes()))
+        .ok()??;
+    if user.disabled {
+        None
+    } else {
+        Some(user)
+    }
 }
 
 /// Git smart-HTTP transport via `git http-backend` (CGI).
@@ -6166,6 +6710,17 @@ fn router(state: AppState) -> Router {
         .route("/~profile", get(profile_page))
         .route("/~profile/ssh-keys", post(ssh_key_add))
         .route("/~profile/ssh-keys/{id}/delete", post(ssh_key_delete))
+        .route("/login/2fa", get(login_2fa_form).post(login_2fa))
+        .route("/~profile/tokens", post(token_create))
+        .route("/~profile/tokens/{id}/delete", post(token_delete))
+        .route("/~profile/totp/setup", post(totp_setup))
+        .route("/~profile/totp/enable", post(totp_enable))
+        .route("/~profile/totp/disable", post(totp_disable))
+        .route("/~profile/gpg", post(gpg_add))
+        .route("/~profile/gpg/{id}/delete", post(gpg_delete))
+        .route("/~password-reset", get(reset_form))
+        .route("/~password-reset/request", post(reset_request))
+        .route("/~password-reset/consume", post(reset_consume))
         .route(
             "/projects/{name}/~settings/protection",
             get(protection_page).post(protection_create),
