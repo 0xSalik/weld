@@ -60,6 +60,7 @@ pub enum Executor {
     ServerShell,
     ServerDocker,
     Agent,
+    Kubernetes,
 }
 
 impl Executor {
@@ -68,12 +69,14 @@ impl Executor {
             Executor::ServerShell => "server-shell",
             Executor::ServerDocker => "server-docker",
             Executor::Agent => "agent",
+            Executor::Kubernetes => "kubernetes",
         }
     }
     pub fn parse(s: &str) -> Executor {
         match s {
             "server-docker" => Executor::ServerDocker,
             "agent" => Executor::Agent,
+            "kubernetes" => Executor::Kubernetes,
             _ => Executor::ServerShell,
         }
     }
@@ -182,6 +185,11 @@ pub fn run_job_in_dir(
                     continue;
                 }
                 let result = match executor {
+                    Executor::Kubernetes => {
+                        // Real k8s scheduling needs a cluster; fail loudly
+                        // with guidance instead of silently running locally.
+                        Err("kubernetes executor: kubectl/cluster access is not configured on this server (see docs/spec/workspaces.md)".to_string())
+                    }
                     Executor::ServerDocker => {
                         let image = step
                             .image

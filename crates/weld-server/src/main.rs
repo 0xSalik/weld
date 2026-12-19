@@ -1589,7 +1589,7 @@ async fn builds_list(
 <form method='post' action='/projects/{}/~builds'>\
 <input name='job_name' list='jobs' placeholder='job name' required><datalist id='jobs'>{job_opts}</datalist> \
 <input name='branch' value='main' placeholder='branch'> \
-<select name='executor'><option>server-shell</option><option>server-docker</option><option>agent</option></select> \
+<select name='executor'><option>server-shell</option><option>server-docker</option><option>agent</option><option>kubernetes</option></select> \
 <button>Run job</button></form>\
 <table><thead><tr><th>#</th><th>Job</th><th>Branch</th><th>Status</th><th>Badge</th></tr></thead><tbody>{rows}</tbody></table></div>",
         weld_web::esc(&p.path),
@@ -2744,6 +2744,273 @@ async fn v2_handler(
     (StatusCode::NOT_FOUND, "unknown registry path").into_response()
 }
 
+fn workspace_dir(data_dir: &std::path::Path, workspace_id: i64) -> PathBuf {
+    data_dir
+        .join("workspaces")
+        .join(workspace_id.to_string())
+        .join("work")
+}
+
+#[derive(Deserialize)]
+struct WorkspaceForm {
+    name: String,
+    branch: String,
+    image: String,
+    command: String,
+}
+
+async fn workspaces_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let list = {
+        let db = s.db.lock().unwrap();
+        db.list_workspaces(Some(p.id)).unwrap_or_default()
+    };
+    let mut rows = String::new();
+    for w in &list {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>\
+<a href='/projects/{}/~workspaces/{}/terminal'>Terminal</a> \
+<form method='post' action='/projects/{}/~workspaces/{}/start' style='display:inline'><button class='ghost'>Start</button></form> \
+<form method='post' action='/projects/{}/~workspaces/{}/stop' style='display:inline'><button class='ghost'>Stop</button></form> \
+<form method='post' action='/projects/{}/~workspaces/{}/delete' style='display:inline'><button class='ghost'>Delete</button></form></td></tr>",
+            weld_web::esc(&w.name),
+            weld_web::esc(&w.branch),
+            weld_web::esc(&w.image),
+            weld_web::esc(&w.status),
+            weld_web::esc(&p.path), w.id,
+            weld_web::esc(&p.path), w.id,
+            weld_web::esc(&p.path), w.id,
+            weld_web::esc(&p.path), w.id
+        ));
+    }
+    let body = format!(
+        "<div class='card'><h1>Workspaces — {}</h1>\
+<form method='post' action='/projects/{}/~workspaces'>\
+<div class='row'><label>Name</label><input name='name' required></div>\
+<div class='row'><label>Branch</label><input name='branch' value='main'></div>\
+<div class='row'><label>Image (informational)</label><input name='image' value='ubuntu'></div>\
+<div class='row'><label>Setup commands</label><textarea name='command' rows='3'></textarea></div>\
+<button>Create workspace</button></form>\
+<table><thead><tr><th>Name</th><th>Branch</th><th>Image</th><th>Status</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Workspaces",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn workspaces_global(State(s): State<AppState>, headers: HeaderMap) -> Html<String> {
+    let user = current_user(&s, &headers);
+    let list = {
+        let db = s.db.lock().unwrap();
+        db.list_workspaces(None).unwrap_or_default()
+    };
+    let rows: String = list
+        .iter()
+        .map(|w| {
+            format!(
+                "<tr><td>{} #{}</td><td>{}</td><td>{}</td></tr>",
+                w.project_id,
+                w.id,
+                weld_web::esc(&w.name),
+                weld_web::esc(&w.status)
+            )
+        })
+        .collect();
+    Html(weld_web::page(
+        "Workspaces",
+        user.as_ref().map(|u| u.name.as_str()),
+        &format!("<div class='card'><h1>Workspaces</h1><table><tbody>{rows}</tbody></table></div>"),
+    ))
+}
+
+async fn workspace_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<WorkspaceForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let branch = if f.branch.trim().is_empty() {
+        "main".to_string()
+    } else {
+        f.branch.trim().to_string()
+    };
+    let ws = {
+        let db = s.db.lock().unwrap();
+        db.create_workspace(
+            p.id,
+            user.id,
+            f.name.trim(),
+            &branch,
+            f.image.trim(),
+            &f.command,
+        )
+    };
+    let ws = match ws {
+        Ok(w) => w,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    // Provision: clone the branch into the workspace dir (server-shell provisioner).
+    let dir = workspace_dir(&s.data_dir, ws.id);
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let clone = std::process::Command::new("git")
+        .args(["clone", "-q", "-b", &branch])
+        .arg(&bare)
+        .arg(&dir)
+        .output();
+    let cloned = matches!(&clone, Ok(o) if o.status.success());
+    if !cloned {
+        // Empty repo / missing branch: start with an empty dir.
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    if !f.command.trim().is_empty() {
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&f.command)
+            .current_dir(&dir)
+            .output();
+    }
+    Redirect::to(&format!("/projects/{}/~workspaces", p.path)).into_response()
+}
+
+async fn workspace_action(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id, action)): Path<(String, i64, String)>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    match action.as_str() {
+        "start" => {
+            let _ = s.db.lock().unwrap().set_workspace_status(id, "running");
+        }
+        "stop" => {
+            let _ = s.db.lock().unwrap().set_workspace_status(id, "stopped");
+        }
+        "delete" => {
+            let _ = s.db.lock().unwrap().delete_workspace(id);
+            let root = s.data_dir.join("workspaces").join(id.to_string());
+            let _ = std::fs::remove_dir_all(root);
+        }
+        _ => {}
+    }
+    Redirect::to(&format!("/projects/{}/~workspaces", p.path)).into_response()
+}
+
+async fn workspace_terminal_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, i64)>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let body = format!(
+        "<div class='card'><h1>Terminal — workspace {}</h1>\
+<pre id='out' style='height:420px;overflow:auto;background:#151521;color:#d5d8e4;padding:12px'></pre>\
+<input id='in' placeholder='type a command and press Enter' autofocus>\
+<script>let ws=new WebSocket('ws://'+location.host+'/projects/{}/~workspaces/{}/terminal/ws');\
+let out=document.getElementById('out');\
+ws.onmessage=e=>{{out.textContent+=e.data;out.scrollTop=out.scrollHeight;}};\
+document.getElementById('in').addEventListener('keydown',e=>{{if(e.key==='Enter'){{ws.send(e.target.value+'\\n');e.target.value='';}}}});</script></div>",
+        id,
+        weld_web::esc(&name),
+        id
+    );
+    Html(weld_web::page(
+        "Terminal",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn workspace_terminal_ws(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, i64)>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "login required").into_response();
+    }
+    let _ = lookup_project(&s, &name);
+    let dir = workspace_dir(&s.data_dir, id);
+    let _ = std::fs::create_dir_all(&dir);
+    ws.on_upgrade(move |socket| async move {
+        use futures_util::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut child = match tokio::process::Command::new("sh")
+            .args(["-c", "exec sh 2>&1"])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let mut socket = socket;
+        let mut buf = [0u8; 4096];
+        loop {
+            tokio::select! {
+                msg = socket.next() => {
+                    match msg {
+                        Some(Ok(axum::extract::ws::Message::Text(t))) => {
+                            if stdin.write_all(t.as_bytes()).await.is_err() { break; }
+                        }
+                        Some(Ok(axum::extract::ws::Message::Close(_))) | None => break,
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) => break,
+                    }
+                }
+                n = stdout.read(&mut buf) => {
+                    match n {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            if socket.send(axum::extract::ws::Message::Text(text.into())).await.is_err() { break; }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+            }
+        }
+        let _ = child.kill().await;
+    })
+    .into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -3209,6 +3476,23 @@ fn router(state: AppState) -> Router {
         .route("/~code-search/symbols", get(code_search_symbols))
         .route("/projects/{name}/~stats", get(project_stats))
         .route("/~command-palette", get(command_palette))
+        .route("/~workspaces", get(workspaces_global))
+        .route(
+            "/projects/{name}/~workspaces",
+            get(workspaces_list).post(workspace_create),
+        )
+        .route(
+            "/projects/{name}/~workspaces/{id}/{action}",
+            post(workspace_action),
+        )
+        .route(
+            "/projects/{name}/~workspaces/{id}/terminal",
+            get(workspace_terminal_page),
+        )
+        .route(
+            "/projects/{name}/~workspaces/{id}/terminal/ws",
+            get(workspace_terminal_ws),
+        )
         .route("/~packages", get(packs_global))
         .route("/~packages/npm/{name}", get(npm_index))
         .route("/~packages/pypi/{name}", get(pypi_index))

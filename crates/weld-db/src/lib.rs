@@ -8,6 +8,7 @@ pub const MIGRATION_0002: &str = include_str!("../migrations/0002_pulls.sql");
 pub const MIGRATION_0003: &str = include_str!("../migrations/0003_issues.sql");
 pub const MIGRATION_0004: &str = include_str!("../migrations/0004_builds.sql");
 pub const MIGRATION_0005: &str = include_str!("../migrations/0005_packages.sql");
+pub const MIGRATION_0006: &str = include_str!("../migrations/0006_workspaces.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -66,6 +67,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0005)
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0006)
             .map_err(|e| e.to_string())
     }
 
@@ -1005,6 +1009,89 @@ impl Db {
             }
         }
         Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    pub id: i64,
+    pub project_id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub branch: String,
+    pub image: String,
+    pub command: String,
+    pub status: String,
+}
+
+fn workspace_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
+    Ok(Workspace {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        user_id: r.get(2)?,
+        name: r.get(3)?,
+        branch: r.get(4)?,
+        image: r.get(5)?,
+        command: r.get(6)?,
+        status: r.get(7)?,
+    })
+}
+
+impl Db {
+    pub fn create_workspace(
+        &self,
+        project_id: i64,
+        user_id: i64,
+        name: &str,
+        branch: &str,
+        image: &str,
+        command: &str,
+    ) -> Result<Workspace, String> {
+        self.conn.execute(
+            "INSERT INTO workspaces(project_id,user_id,name,branch,image,command) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![project_id, user_id, name, branch, image, command],
+        ).map_err(|e| e.to_string())?;
+        self.workspace_by_id(self.conn.last_insert_rowid())?
+            .ok_or_else(|| "workspace vanished".into())
+    }
+    pub fn workspace_by_id(&self, id: i64) -> Result<Option<Workspace>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,user_id,name,branch,image,command,status FROM workspaces WHERE id=?1").map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![id], workspace_from_row)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn list_workspaces(&self, project_id: Option<i64>) -> Result<Vec<Workspace>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,user_id,name,branch,image,command,status FROM workspaces ORDER BY id DESC LIMIT 200").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], workspace_from_row)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            let w = r.map_err(|e| e.to_string())?;
+            if project_id.map(|p| p == w.project_id).unwrap_or(true) {
+                out.push(w);
+            }
+        }
+        Ok(out)
+    }
+    pub fn set_workspace_status(&self, id: i64, status: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE workspaces SET status=?1 WHERE id=?2",
+                params![status, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn delete_workspace(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM workspaces WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
