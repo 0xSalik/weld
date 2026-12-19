@@ -4271,6 +4271,441 @@ async fn maven_handler(
     }
 }
 
+fn b64_encode_std(data: &[u8]) -> String {
+    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(B64[(b[0] >> 2) as usize] as char);
+        out.push(B64[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn ssh_fingerprint(openssh_line: &str) -> String {
+    let mut parts = openssh_line.split_whitespace();
+    let _algo = parts.next();
+    let Some(blob) = parts.next() else {
+        return String::new();
+    };
+    let Some(bytes) = b64_decode(blob) else {
+        return String::new();
+    };
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    let digest: Vec<u8> = h.finalize().to_vec();
+    format!("SHA256:{}", b64_encode_std(&digest).trim_end_matches('='))
+}
+
+async fn profile_page(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let keys = {
+        let db = s.db.lock().unwrap();
+        db.list_ssh_keys(user.id).unwrap_or_default()
+    };
+    let rows: String = keys
+        .iter()
+        .map(|k| format!(
+            "<tr><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td><form method='post' action='/~profile/ssh-keys/{}/delete'><button class='ghost'>Delete</button></form></td></tr>",
+            weld_web::esc(&k.label),
+            weld_web::esc(&k.fingerprint),
+            weld_web::esc(&k.public_key.chars().take(60).collect::<String>()),
+            k.id
+        ))
+        .collect();
+    let body = format!(
+        "<div class='card'><h1>Profile — {}</h1><p class='muted'>{}</p>\
+<h2>SSH keys</h2><p>Git over SSH: <code>ssh://git@&lt;host&gt;:6611/&lt;project&gt;.git</code> (clone/push with a key registered here).</p>\
+<form method='post' action='/~profile/ssh-keys'>\
+<div class='row'><label>Label</label><input name='label'></div>\
+<div class='row'><label>Public key (OpenSSH format)</label><textarea name='public_key' rows='3' required placeholder='ssh-ed25519 AAAA... you@host'></textarea></div>\
+<button>Add SSH key</button></form>\
+<table><thead><tr><th>Label</th><th>Fingerprint</th><th>Key</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>",
+        weld_web::esc(&user.name),
+        weld_web::esc(&user.email)
+    );
+    Html(weld_web::page("Profile", Some(&user.name), &body)).into_response()
+}
+
+#[derive(Deserialize)]
+struct SshKeyForm {
+    label: String,
+    public_key: String,
+}
+
+async fn ssh_key_add(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<SshKeyForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let line = f.public_key.trim().to_string();
+    let mut parts = line.split_whitespace();
+    if parts.next().is_none() || parts.next().is_none() {
+        return err_page(
+            &s,
+            &headers,
+            "public key must look like: ssh-ed25519 AAAA... comment",
+        )
+        .into_response();
+    }
+    let fp = ssh_fingerprint(&line);
+    let res = {
+        let db = s.db.lock().unwrap();
+        db.add_ssh_key(user.id, f.label.trim(), &line, &fp)
+    };
+    match res {
+        Ok(_) => Redirect::to("/~profile").into_response(),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn ssh_key_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let _ = s.db.lock().unwrap().delete_ssh_key(id);
+    Redirect::to("/~profile").into_response()
+}
+
+// ---- Git over SSH (russh) ----
+
+struct SshHandler {
+    state: AppState,
+    authed_user: Option<String>,
+    channels: std::collections::HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>,
+    stdin_slot: Option<tokio::process::ChildStdin>,
+}
+
+#[allow(clippy::manual_async_fn)]
+impl russh::server::Handler for SshHandler {
+    type Error = russh::Error;
+
+    async fn auth_password(
+        &mut self,
+        user: &str,
+        password: &str,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        let ok = {
+            let db = self.state.db.lock().unwrap();
+            db.user_by_name(user)
+                .ok()
+                .flatten()
+                .map(|u| weld_auth::verify_password(password, &u.pass_hash))
+                .unwrap_or(false)
+        };
+        if ok {
+            self.authed_user = Some(user.to_string());
+            Ok(russh::server::Auth::Accept)
+        } else {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        let openssh = key.public_key.to_openssh().unwrap_or_default();
+        let found = {
+            let db = self.state.db.lock().unwrap();
+            db.user_by_ssh_key(&openssh).ok().flatten()
+        };
+        match found {
+            Some(u) => {
+                self.authed_user = Some(u.name);
+                Ok(russh::server::Auth::Accept)
+            }
+            None => Ok(russh::server::Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            }),
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
+        let _ = reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: russh::ChannelId,
+        data: &[u8],
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        let _ = session.channel_success(channel);
+        let Some(user) = self.authed_user.clone() else {
+            let _ = session.data(
+                channel,
+                axum::body::Bytes::from_static(b"weld: authentication required\n"),
+            );
+            let _ = session.exit_status_request(channel, 1);
+            let _ = session.close(channel);
+            return Ok(());
+        };
+        let cmd = String::from_utf8_lossy(data).trim().to_string();
+        let Some((prog, raw_path)) = parse_git_command(&cmd) else {
+            let _ = session.data(
+                channel,
+                axum::body::Bytes::from(
+                    format!(
+                        "weld: only git-upload-pack/git-receive-pack are supported (got: {cmd})\n"
+                    )
+                    .into_bytes(),
+                ),
+            );
+            let _ = session.exit_status_request(channel, 1);
+            let _ = session.close(channel);
+            return Ok(());
+        };
+        let Some(project) = project_from_ssh_path(&self.state, &raw_path) else {
+            let _ = session.data(
+                channel,
+                axum::body::Bytes::from(
+                    format!("weld: project not found for path {raw_path}\n").into_bytes(),
+                ),
+            );
+            let _ = session.exit_status_request(channel, 1);
+            let _ = session.close(channel);
+            return Ok(());
+        };
+        if prog == "git-receive-pack" {
+            let _ = user; // any authenticated user may push in P2 scope (no per-project RBAC yet)
+        }
+        let bare = weld_git::bare_path(&self.state.data_dir, project.id);
+        let mut child = match tokio::process::Command::new(prog)
+            .arg(&bare)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = session.data(
+                    channel,
+                    axum::body::Bytes::from(format!("weld: spawn {prog}: {e}\n").into_bytes()),
+                );
+                let _ = session.exit_status_request(channel, 1);
+                let _ = session.close(channel);
+                return Ok(());
+            }
+        };
+        let stdin = child.stdin.take().expect("stdin");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let mut stderr = child.stderr.take().expect("stderr");
+        self.stdin_slot = Some(stdin);
+        let Some(chan) = self.channels.remove(&channel) else {
+            return Ok(());
+        };
+        let (_read_half, write_half) = chan.split();
+        let chan = std::sync::Arc::new(write_half);
+        let chan_err = chan.clone();
+        let chan_wait = chan.clone();
+        let out_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        tracing::debug!(target: "weld::ssh", "child stdout {n} bytes");
+                        let _ = chan.data_bytes(buf[..n].to_vec()).await;
+                    }
+                }
+            }
+        });
+        let err_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = chan_err.extended_data_bytes(1, buf[..n].to_vec()).await;
+                    }
+                }
+            }
+        });
+        // Waiter: once the child exits and readers drain, send exit status,
+        // EOF and close through the Channel object (proper flush order).
+        tokio::spawn(async move {
+            let status = child.wait().await;
+            tracing::debug!(target: "weld::ssh", "child finished: {status:?}");
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), out_task).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_task).await;
+            let code = status.map(|s| s.code().unwrap_or(1) as u32).unwrap_or(1);
+            let _ = chan_wait.exit_status(code).await;
+            let _ = chan_wait.eof().await;
+            let _ = chan_wait.close().await;
+        });
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: russh::ChannelId,
+        data: &[u8],
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        use tokio::io::AsyncWriteExt;
+        if let Some(stdin) = self.stdin_for_mut(channel) {
+            let _ = stdin.write_all(data).await;
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        _channel: russh::ChannelId,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        use tokio::io::AsyncWriteExt;
+        if let Some(mut stdin) = self.stdin_slot.take() {
+            let _ = stdin.shutdown().await;
+        }
+        Ok(())
+    }
+}
+
+impl SshHandler {
+    fn stdin_for_mut(
+        &mut self,
+        _channel: russh::ChannelId,
+    ) -> Option<&mut tokio::process::ChildStdin> {
+        self.stdin_slot.as_mut()
+    }
+}
+
+fn ssh_host_key(data_dir: &std::path::Path) -> russh::keys::PrivateKey {
+    let path = data_dir.join("ssh_host_key");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(key) = text.trim().parse::<russh::keys::PrivateKey>() {
+            return key;
+        }
+        if let Ok(key) = russh::keys::PrivateKey::from_openssh(text.trim()) {
+            return key;
+        }
+    }
+    // Generate from OS randomness without depending on a specific rand_core version.
+    let mut seed = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let _ = f.read_exact(&mut seed);
+    }
+    let keypair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed);
+    let key = russh::keys::PrivateKey::from(keypair);
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(
+        &path,
+        key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap_or_default(),
+    );
+    key
+}
+
+struct SshServerFactory {
+    state: AppState,
+}
+
+impl russh::server::Server for SshServerFactory {
+    type Handler = SshHandler;
+
+    fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
+        SshHandler {
+            state: self.state.clone(),
+            authed_user: None,
+            channels: std::collections::HashMap::new(),
+            stdin_slot: None,
+        }
+    }
+}
+
+async fn run_ssh_server(state: AppState, bind: String, port: u16) {
+    let host_key = ssh_host_key(&state.data_dir);
+    let config = std::sync::Arc::new(russh::server::Config {
+        keys: vec![host_key],
+        ..Default::default()
+    });
+    let addr = format!("{bind}:{port}");
+    tracing::info!("Weld SSH listening on {addr}");
+    let mut server = SshServerFactory {
+        state: state.clone(),
+    };
+    if let Err(e) = russh::server::Server::run_on_address(&mut server, config, addr.as_str()).await
+    {
+        tracing::error!("ssh server on {addr} stopped: {e}");
+    }
+}
+
+fn parse_git_command(cmd: &str) -> Option<(&'static str, String)> {
+    for prog in ["git-upload-pack", "git-receive-pack"] {
+        if let Some(rest) = cmd.strip_prefix(prog) {
+            let path = rest
+                .trim()
+                .trim_matches('\'')
+                .trim_matches('"')
+                .trim()
+                .to_string();
+            if !path.is_empty() {
+                return Some((
+                    if prog == "git-upload-pack" {
+                        "git-upload-pack"
+                    } else {
+                        "git-receive-pack"
+                    },
+                    path,
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn project_from_ssh_path(state: &AppState, raw: &str) -> Option<weld_db::Project> {
+    // Forms: "demo.git", "/demo.git", "projects/demo.git", "git@host:demo.git" handled by client path anyway.
+    let base = raw.rsplit('/').next().unwrap_or(raw);
+    let name = base.strip_suffix(".git").unwrap_or(base);
+    let db = state.db.lock().ok()?;
+    db.project_by_path(name).ok()?
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -4842,6 +5277,9 @@ fn router(state: AppState) -> Router {
         .route("/~dashboards", get(dashboards_page).post(dashboard_create))
         .route("/~admin/audit", get(audit_page))
         .route("/internal/push", post(internal_push))
+        .route("/~profile", get(profile_page))
+        .route("/~profile/ssh-keys", post(ssh_key_add))
+        .route("/~profile/ssh-keys/{id}/delete", post(ssh_key_delete))
         .route(
             "/projects/{name}/~settings/protection",
             get(protection_page).post(protection_create),
@@ -5048,6 +5486,17 @@ async fn main() {
         requests: Arc::new(Mutex::new(0)),
         port: cfg.port,
     };
+    let ssh_port: u16 = std::env::var("WELD_SSH_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6611);
+    if ssh_port > 0 {
+        let ssh_state = state.clone();
+        let ssh_bind = cfg.bind.clone();
+        tokio::spawn(async move {
+            run_ssh_server(ssh_state, ssh_bind, ssh_port).await;
+        });
+    }
     let app = router(state);
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr)

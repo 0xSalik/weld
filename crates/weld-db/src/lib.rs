@@ -12,6 +12,7 @@ pub const MIGRATION_0006: &str = include_str!("../migrations/0006_workspaces.sql
 pub const MIGRATION_0007: &str = include_str!("../migrations/0007_ai.sql");
 pub const MIGRATION_0008: &str = include_str!("../migrations/0008_features.sql");
 pub const MIGRATION_0009: &str = include_str!("../migrations/0009_protection.sql");
+pub const MIGRATION_0010: &str = include_str!("../migrations/0010_ssh.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -82,6 +83,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0009)
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0010)
             .map_err(|e| e.to_string())
     }
 
@@ -1352,6 +1356,88 @@ impl Db {
             params![pr_id],
             |r| r.get(0),
         ).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SshKey {
+    pub id: i64,
+    pub user_id: i64,
+    pub label: String,
+    pub public_key: String,
+    pub fingerprint: String,
+}
+
+impl Db {
+    pub fn add_ssh_key(
+        &self,
+        user_id: i64,
+        label: &str,
+        public_key: &str,
+        fingerprint: &str,
+    ) -> Result<SshKey, String> {
+        self.conn
+            .execute(
+                "INSERT INTO ssh_keys(user_id,label,public_key,fingerprint) VALUES(?1,?2,?3,?4)",
+                params![user_id, label, public_key, fingerprint],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(SshKey {
+            id: self.conn.last_insert_rowid(),
+            user_id,
+            label: label.to_string(),
+            public_key: public_key.to_string(),
+            fingerprint: fingerprint.to_string(),
+        })
+    }
+    pub fn list_ssh_keys(&self, user_id: i64) -> Result<Vec<SshKey>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,user_id,label,public_key,fingerprint FROM ssh_keys WHERE user_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(SshKey {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    label: r.get(2)?,
+                    public_key: r.get(3)?,
+                    fingerprint: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn delete_ssh_key(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM ssh_keys WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Match an OpenSSH public key line (algorithm + base64 blob, ignoring comment).
+    pub fn user_by_ssh_key(&self, openssh: &str) -> Result<Option<User>, String> {
+        let mut parts = openssh.split_whitespace();
+        let (Some(algo), Some(blob)) = (parts.next(), parts.next()) else {
+            return Ok(None);
+        };
+        let normalized = format!("{algo} {blob}");
+        let mut stmt = self.conn.prepare("SELECT u.id,u.name,u.email,u.pass_hash FROM ssh_keys k JOIN users u ON u.id=k.user_id WHERE k.public_key LIKE ?1").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![format!("{normalized}%")], |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    email: r.get(2)?,
+                    pass_hash: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        if let Some(row) = rows.into_iter().next() {
+            let u = row.map_err(|e| e.to_string())?;
+            return Ok(Some(u));
+        }
+        Ok(None)
     }
 }
 
