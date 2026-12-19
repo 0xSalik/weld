@@ -60,6 +60,12 @@ pub fn init_bare(path: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
+    // Allow smart-HTTP push (receive-pack) by default; auth enforced by server.
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["config", "http.receivepack", "true"])
+        .output();
     Ok(())
 }
 
@@ -114,6 +120,112 @@ pub fn log_oneline(repo: &Path, rev: &str, n: usize) -> Result<Vec<String>, Stri
         Ok(raw) => Ok(raw.lines().map(|s| s.to_string()).collect()),
         Err(_) => Ok(Vec::new()),
     }
+}
+
+/// Default (HEAD) branch short name of a bare repo, fallback "main".
+pub fn default_branch(repo: &Path) -> String {
+    run(repo, &["symbolic-ref", "--short", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "main".to_string())
+}
+
+/// Create/update a branch ref pointing at `rev` (default HEAD).
+pub fn create_branch(repo: &Path, name: &str, rev: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains("..") || name.starts_with('-') {
+        return Err("invalid branch name".into());
+    }
+    run(repo, &["update-ref", &format!("refs/heads/{name}"), rev])?;
+    Ok(())
+}
+
+/// Delete a branch ref (refuses the default branch).
+pub fn delete_branch(repo: &Path, name: &str) -> Result<(), String> {
+    if name == default_branch(repo) {
+        return Err("cannot delete the default branch".into());
+    }
+    run(repo, &["update-ref", "-d", &format!("refs/heads/{name}")])?;
+    Ok(())
+}
+
+/// Blame output lines for a path at HEAD.
+pub fn blame(repo: &Path, path: &str) -> Result<String, String> {
+    run(repo, &["blame", "--date=short", "HEAD", "--", path])
+}
+
+/// `git show` (stat + diff) for a revision, truncated by the caller if needed.
+pub fn show_revision(repo: &Path, rev: &str) -> Result<String, String> {
+    run(repo, &["show", "--stat", "-p", rev])
+}
+
+/// Commit a single file through the web UI: clone bare repo to a temp dir,
+/// write the file, commit, push back to the default branch.
+pub fn commit_file(
+    bare: &Path,
+    path: &str,
+    content: &str,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+) -> Result<(), String> {
+    if path.is_empty() || path.contains("..") || path.starts_with('/') {
+        return Err("invalid file path".into());
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("weld-commit-{}-{nonce}", std::process::id()));
+    let work = tmp.join("work");
+    let cleanup = |tmp: &Path| {
+        let _ = std::fs::remove_dir_all(tmp);
+    };
+    let result = (|| -> Result<(), String> {
+        let out = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(bare)
+            .arg(&work)
+            .output()
+            .map_err(|e| format!("git clone: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "clone failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let branch = default_branch(bare);
+        // Empty repo: clone has no branch checked out; init it.
+        let target = work.join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&target, content).map_err(|e| e.to_string())?;
+        let git = |args: &[&str]| -> Result<String, String> {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(&work)
+                .args(args)
+                .output()
+                .map_err(|e| format!("git: {e}"))?;
+            if !o.status.success() {
+                return Err(format!(
+                    "git {}: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        git(&["config", "user.name", author_name])?;
+        git(&["config", "user.email", author_email])?;
+        git(&["add", "--", path])?;
+        git(&["commit", "-qm", message])?;
+        git(&["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")])?;
+        Ok(())
+    })();
+    cleanup(&tmp);
+    result
 }
 
 /// File contents at `rev:path`.
@@ -203,6 +315,39 @@ mod tests {
         assert!(log_oneline(&bare, "HEAD", 5).unwrap()[0].contains("initial commit"));
         assert_eq!(branches(&bare).unwrap(), vec!["main".to_string()]);
         assert!(tags(&bare).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_commit_file_into_empty_bare() {
+        if ensure_git().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("weld-git-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bare = dir.join("w.git");
+        init_bare(&bare).unwrap();
+        // Existing bare repos may lack receivepack config; commit_file pushes
+        // over the file transport, which does not need it.
+        commit_file(
+            &bare,
+            "docs/hello.txt",
+            "hello weld\n",
+            "add hello",
+            "Tester",
+            "t@example.com",
+        )
+        .unwrap();
+        assert!(show_file(&bare, "HEAD", "docs/hello.txt")
+            .unwrap()
+            .contains("hello weld"));
+        create_branch(&bare, "feature", "HEAD").unwrap();
+        assert!(branches(&bare).unwrap().contains(&"feature".to_string()));
+        delete_branch(&bare, "feature").unwrap();
+        assert!(!branches(&bare).unwrap().contains(&"feature".to_string()));
+        assert!(blame(&bare, "docs/hello.txt")
+            .unwrap()
+            .contains("hello weld"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

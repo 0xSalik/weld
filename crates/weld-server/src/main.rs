@@ -2,8 +2,9 @@
 //! Default HTTP port 6610 (compat with old server.properties).
 
 use axum::{
-    extract::{Path, State},
-    http::{header, HeaderMap, StatusCode},
+    body::{Body, Bytes},
+    extract::{Path, Request, State},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
     Form, Router,
@@ -359,8 +360,10 @@ async fn project_files(
     let mut rows = String::new();
     for e in &entries {
         rows.push_str(&format!(
-            "<tr><td>{} {}</td><td class='muted'>{}</td></tr>",
+            "<tr><td>{} <a href='/projects/{}/~files/{}'>{}</a></td><td class='muted'>{}</td></tr>",
             weld_web::esc(&e.kind),
+            weld_web::esc(&p.path),
+            weld_web::esc(&e.name),
             weld_web::esc(&e.name),
             weld_web::esc(&e.oid[..e.oid.len().min(8)])
         ));
@@ -370,9 +373,11 @@ async fn project_files(
     }
     let body = format!(
         "<div class='card'><h1>Files — {}</h1><p><a href='/projects/{}'>Overview</a></p>\
+<p>Clone URL: <code>{}</code> (append to the server origin; push needs login or Basic auth)</p>\
 <table><thead><tr><th>Name</th><th>Object</th></tr></thead><tbody>{rows}</tbody></table></div>",
         weld_web::esc(&p.path),
-        weld_web::esc(&p.path)
+        weld_web::esc(&p.path),
+        weld_web::esc(&format!("/projects/{}.git", p.path))
     );
     Html(weld_web::page(
         &format!("{} ~files", p.path),
@@ -428,6 +433,384 @@ async fn project_commits(
     .into_response()
 }
 
+fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| *b != b'=').collect();
+    let mut out = Vec::new();
+    for chunk in clean.chunks(4) {
+        let mut n: u32 = 0;
+        for (i, b) in chunk.iter().enumerate() {
+            n += val(*b)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+fn basic_auth_user(state: &AppState, headers: &HeaderMap) -> Option<weld_db::User> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let encoded = raw.strip_prefix("Basic ")?;
+    let decoded = b64_decode(encoded.trim())?;
+    let text = String::from_utf8(decoded).ok()?;
+    let (name, pass) = text.split_once(':')?;
+    let db = state.db.lock().ok()?;
+    let user = db.user_by_name(name).ok()??;
+    weld_auth::verify_password(pass, &user.pass_hash).then_some(user)
+}
+
+/// Git smart-HTTP transport via `git http-backend` (CGI).
+/// Clone URL: http://<host>/projects/<name>.git
+/// Upload-pack is public-read; receive-pack requires session or Basic auth.
+async fn git_fallback(
+    State(s): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    mut req: Request<Body>,
+) -> Response {
+    let path = uri.path().to_string();
+    let Some(rest) = path.strip_prefix("/projects/") else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let Some((name, sub)) = rest.split_once(".git") else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let sub = sub.trim_start_matches('/');
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let query = uri.query().unwrap_or("");
+    let needs_auth = sub.contains("receive-pack") || query.contains("git-receive-pack");
+    let user = current_user(&s, &headers).or_else(|| basic_auth_user(&s, &headers));
+    if needs_auth && user.is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Basic realm=\"weld\"")],
+            "authentication required for push",
+        )
+            .into_response();
+    }
+    let body: Bytes = axum::body::to_bytes(std::mem::take(req.body_mut()), 512 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let projects_root = s.data_dir.join("site").join("projects");
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("http-backend")
+        .env("GIT_PROJECT_ROOT", &projects_root)
+        .env("GIT_HTTP_EXPORT_ALL", "1")
+        .env("PATH_INFO", format!("/{}.git/{sub}", p.id))
+        .env("QUERY_STRING", query)
+        .env("REQUEST_METHOD", req.method().as_str())
+        .env(
+            "CONTENT_TYPE",
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        )
+        .env(
+            "REMOTE_USER",
+            user.as_ref().map(|u| u.name.as_str()).unwrap_or(""),
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(&body).await;
+    }
+    let output = match child.wait_with_output().await {
+        Ok(o) => o,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let raw = output.stdout;
+    // Parse CGI headers.
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, i + 4))
+        .or_else(|| {
+            raw.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|i| (i, i + 2))
+        });
+    let (head, payload) = match split {
+        Some((h, b)) => (&raw[..h], &raw[b..]),
+        None => (&raw[..], &[][..]),
+    };
+    let head_text = String::from_utf8_lossy(head);
+    let mut status = StatusCode::OK;
+    let mut resp_headers: Vec<(String, String)> = Vec::new();
+    for line in head_text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+            if k == "status" {
+                if let Some(code) = v
+                    .split_whitespace()
+                    .next()
+                    .and_then(|c| c.parse::<u16>().ok())
+                {
+                    status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+                }
+            } else {
+                resp_headers.push((k, v));
+            }
+        }
+    }
+    let mut resp = Response::new(Body::from(payload.to_vec()));
+    *resp.status_mut() = status;
+    for (k, v) in resp_headers {
+        if let (Ok(kn), Ok(vn)) = (
+            axum::http::HeaderName::from_bytes(k.as_bytes()),
+            axum::http::HeaderValue::from_str(&v),
+        ) {
+            resp.headers_mut().insert(kn, vn);
+        }
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct EditForm {
+    path: String,
+    content: String,
+    message: String,
+}
+
+async fn edit_file(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<EditForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let msg = if f.message.trim().is_empty() {
+        "edit via web".to_string()
+    } else {
+        f.message.trim().to_string()
+    };
+    match weld_git::commit_file(
+        &bare,
+        f.path.trim(),
+        &f.content,
+        &msg,
+        &user.name,
+        &user.email,
+    ) {
+        Ok(()) => Redirect::to(&format!("/projects/{}/~files", p.path)).into_response(),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn file_view(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, path)): Path<(String, String)>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    // Directory?
+    let entries = weld_git::ls_tree(&bare, "HEAD", &path).unwrap_or_default();
+    let is_dir = entries.iter().any(|e| e.kind == "tree") || path.is_empty();
+    let body = if is_dir && !entries.is_empty() {
+        let rows: String = entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "<tr><td>{} <a href='/projects/{}/~files/{}'>{}</a></td></tr>",
+                    weld_web::esc(&e.kind),
+                    weld_web::esc(&p.path),
+                    weld_web::esc(&format!("{path}{}", e.name)),
+                    weld_web::esc(&e.name)
+                )
+            })
+            .collect();
+        format!(
+            "<div class='card'><h1>{} — {}</h1><table>{rows}</table></div>",
+            weld_web::esc(&p.path),
+            weld_web::esc(&path)
+        )
+    } else {
+        match weld_git::show_file(&bare, "HEAD", &path) {
+            Ok(content) => format!(
+                "<div class='card'><h1>{}</h1><p><a href='/projects/{}/~blame/{}'>Blame</a> · <a href='/projects/{}/~files'>Files</a></p>\
+<pre>{}</pre><h2>Edit</h2><form method='post' action='/projects/{}/~edit'>\
+<input type='hidden' name='path' value='{}'><div class='row'><textarea name='content' rows='14'>{}</textarea></div>\
+<div class='row'><label>Commit message</label><input name='message'></div><button>Commit changes</button></form></div>",
+                weld_web::esc(&path),
+                weld_web::esc(&p.path),
+                weld_web::esc(&path),
+                weld_web::esc(&p.path),
+                weld_web::esc(&content),
+                weld_web::esc(&p.path),
+                weld_web::esc(&path),
+                weld_web::esc(&content)
+            ),
+            Err(e) => format!("<div class='card'><p>{}</p></div>", weld_web::esc(&e)),
+        }
+    };
+    Html(weld_web::page(
+        &path,
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn blame_view(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, path)): Path<(String, String)>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let text = weld_git::blame(&bare, &path).unwrap_or_default();
+    let body = format!(
+        "<div class='card'><h1>Blame — {}</h1><pre>{}</pre></div>",
+        weld_web::esc(&path),
+        weld_web::esc(&text)
+    );
+    Html(weld_web::page(
+        "Blame",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn commit_view(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, oid)): Path<(String, String)>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let text = weld_git::show_revision(&bare, &oid).unwrap_or_default();
+    let body = format!(
+        "<div class='card'><h1>Commit {}</h1><pre>{}</pre></div>",
+        weld_web::esc(&oid),
+        weld_web::esc(&text)
+    );
+    Html(weld_web::page(
+        "Commit",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct BranchForm {
+    branch: String,
+}
+
+async fn branch_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<BranchForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    match weld_git::create_branch(&bare, f.branch.trim(), "HEAD") {
+        Ok(()) => Redirect::to(&format!("/projects/{}/~commits", p.path)).into_response(),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn branch_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<BranchForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    match weld_git::delete_branch(&bare, f.branch.trim()) {
+        Ok(()) => Redirect::to(&format!("/projects/{}/~commits", p.path)).into_response(),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(home))
@@ -440,7 +823,14 @@ fn router(state: AppState) -> Router {
         .route("/projects/new", get(new_project_form).post(create_project))
         .route("/projects/{name}", get(project_overview))
         .route("/projects/{name}/~files", get(project_files))
+        .route("/projects/{name}/~files/{*path}", get(file_view))
+        .route("/projects/{name}/~blame/{*path}", get(blame_view))
         .route("/projects/{name}/~commits", get(project_commits))
+        .route("/projects/{name}/~commits/{oid}", get(commit_view))
+        .route("/projects/{name}/~edit", post(edit_file))
+        .route("/projects/{name}/~branches/create", post(branch_create))
+        .route("/projects/{name}/~branches/delete", post(branch_delete))
+        .fallback(git_fallback)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             |State(s): State<AppState>,
