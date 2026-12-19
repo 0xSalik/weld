@@ -3984,6 +3984,172 @@ async fn protection_delete(
     Redirect::to(&format!("/projects/{}/~settings/protection", p.path)).into_response()
 }
 
+fn wiki_slug(name: &str) -> Result<String, String> {
+    let slug: String = name
+        .trim()
+        .chars()
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect();
+    if slug.is_empty()
+        || slug.contains("..")
+        || slug.contains('/')
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("invalid wiki page name (letters, digits, -, _, .; no slashes)".into());
+    }
+    Ok(slug)
+}
+
+fn render_markdown(md: &str) -> String {
+    let mut html = String::new();
+    let parser = pulldown_cmark::Parser::new_ext(md, pulldown_cmark::Options::all());
+    pulldown_cmark::html::push_html(&mut html, parser);
+    ammonia::clean(&html)
+}
+
+async fn wiki_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let entries = weld_git::ls_tree(&bare, "HEAD", "wiki").unwrap_or_default();
+    let mut items = String::new();
+    for e in &entries {
+        if let Some(page) = e.name.strip_suffix(".md") {
+            items.push_str(&format!(
+                "<li><a href='/projects/{}/~wiki/{}'>{}</a></li>",
+                weld_web::esc(&p.path),
+                weld_web::esc(page),
+                weld_web::esc(page)
+            ));
+        }
+    }
+    if items.is_empty() {
+        items = "<li class='muted'>No wiki pages yet.</li>".into();
+    }
+    let body = format!(
+        "<div class='card'><h1>Wiki — {}</h1><ul>{items}</ul>\
+<form method='post' action='/projects/{}/~wiki'>\
+<div class='row'><label>New page name</label><input name='page' required></div>\
+<div class='row'><label>Content (Markdown)</label><textarea name='content' rows='8'></textarea></div>\
+<button>Create page</button></form></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Wiki",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn wiki_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, page)): Path<(String, String)>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let slug = match wiki_slug(&page) {
+        Ok(v) => v,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let content =
+        weld_git::show_file(&bare, "HEAD", &format!("wiki/{slug}.md")).unwrap_or_default();
+    let html = render_markdown(&content);
+    let body = format!(
+        "<div class='card'><h1>{}</h1><p><a href='/projects/{}/~wiki'>Wiki index</a></p><div>{html}</div>\
+<h2>Edit</h2><form method='post' action='/projects/{}/~wiki/{}'>\
+<div class='row'><textarea name='content' rows='10'>{}</textarea></div>\
+<button>Save page</button></form></div>",
+        weld_web::esc(&slug),
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path),
+        weld_web::esc(&slug),
+        weld_web::esc(&content)
+    );
+    Html(weld_web::page(
+        "Wiki",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct WikiForm {
+    page: Option<String>,
+    content: String,
+}
+
+async fn wiki_save(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, page)): Path<(String, String)>,
+    Form(f): Form<WikiForm>,
+) -> Response {
+    wiki_save_common(s, headers, name, Some(page), f).await
+}
+
+async fn wiki_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<WikiForm>,
+) -> Response {
+    wiki_save_common(s, headers, name, None, f).await
+}
+
+async fn wiki_save_common(
+    s: AppState,
+    headers: HeaderMap,
+    name: String,
+    page_from_path: Option<String>,
+    f: WikiForm,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let raw_name = page_from_path
+        .clone()
+        .or_else(|| f.page.clone())
+        .unwrap_or_default();
+    let slug = match wiki_slug(&raw_name) {
+        Ok(v) => v,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    match weld_git::commit_file(
+        &bare,
+        &format!("wiki/{slug}.md"),
+        &f.content,
+        &format!("wiki: update {slug}"),
+        &user.name,
+        &user.email,
+    ) {
+        Ok(()) => Redirect::to(&format!("/projects/{}/~wiki/{}", p.path, slug)).into_response(),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -4468,6 +4634,11 @@ fn router(state: AppState) -> Router {
         .route(
             "/projects/{name}/~settings/protection/{id}/delete",
             post(protection_delete),
+        )
+        .route("/projects/{name}/~wiki", get(wiki_list).post(wiki_create))
+        .route(
+            "/projects/{name}/~wiki/{page}",
+            get(wiki_page).post(wiki_save),
         )
         .route("/~code-search/text", get(code_search_text))
         .route("/~code-search/files", get(code_search_files))
