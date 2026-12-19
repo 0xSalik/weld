@@ -3419,6 +3419,434 @@ async fn api_build_run(
     }
 }
 
+// ---- Enterprise: license, cluster, storage, dashboards, audit (P10) ----
+
+fn current_license(s: &AppState) -> Option<weld_license::License> {
+    let db = s.db.lock().ok()?;
+    let stored = db.license().ok()?;
+    if stored.token.is_empty() {
+        return None;
+    }
+    weld_license::parse_unverified(&stored.token).ok()
+}
+
+fn ee_is_active(s: &AppState) -> bool {
+    let (lic, now) = {
+        let db = s.db.lock().unwrap();
+        let now = db.now_unix();
+        let l = db.license().ok().and_then(|st| {
+            if st.token.is_empty() {
+                None
+            } else {
+                weld_license::parse_unverified(&st.token).ok()
+            }
+        });
+        (l, now)
+    };
+    weld_license::ee_active(lic.as_ref(), now)
+}
+
+async fn license_page(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = current_user(&s, &headers);
+    let (stored, now) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.license().unwrap_or(weld_db::StoredLicense {
+                token: String::new(),
+                holder: String::new(),
+                edition: "ce".into(),
+                seats: 0,
+                expires_unix: 0,
+                verified: false,
+            }),
+            db.now_unix(),
+        )
+    };
+    let lic = current_license(&s);
+    let status = match &lic {
+        None => "No license installed (CE features only).".to_string(),
+        Some(l) => format!(
+            "{} edition for {}, {} seats, expires {} ({}), signature {}",
+            l.edition,
+            l.holder,
+            l.seats,
+            l.expires_unix,
+            if weld_license::is_expired(l, now) {
+                "EXPIRED — EE features disabled, server keeps running"
+            } else {
+                "active"
+            },
+            if stored.verified {
+                "verified"
+            } else {
+                "UNVERIFIED (no WELD_LICENSE_PUBKEY configured)"
+            }
+        ),
+    };
+    let body = format!(
+        "<div class='card'><h1>License</h1><p>{}</p>\
+<form method='post' action='/~admin/license'><div class='row'><label>License token</label><textarea name='token' rows='3' required></textarea></div><button>Install license</button></form>\
+<p class='muted'>Verification key: env <code>WELD_LICENSE_PUBKEY</code> (64 hex chars). Build flag: <code>--features ee</code> ({})</p></div>",
+        weld_web::esc(&status),
+        if cfg!(feature = "ee") { "compiled in" } else { "not compiled in" }
+    );
+    Html(weld_web::page(
+        "License",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LicenseForm {
+    token: String,
+}
+
+async fn license_save(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<LicenseForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let token = f.token.trim().to_string();
+    let pubkey_hex = std::env::var("WELD_LICENSE_PUBKEY").unwrap_or_default();
+    let (lic, verified) = if pubkey_hex.len() == 64 {
+        let mut pk = [0u8; 32];
+        for i in 0..32 {
+            pk[i] = u8::from_str_radix(&pubkey_hex[2 * i..2 * i + 2], 16).unwrap_or(0);
+        }
+        match weld_license::verify(&pk, &token) {
+            Ok(l) => (l, true),
+            Err(e) => {
+                return err_page(&s, &headers, &format!("license signature invalid: {e}"))
+                    .into_response()
+            }
+        }
+    } else {
+        match weld_license::parse_unverified(&token) {
+            Ok(l) => (l, false),
+            Err(e) => {
+                return err_page(&s, &headers, &format!("license does not parse: {e}"))
+                    .into_response()
+            }
+        }
+    };
+    let _ = s.db.lock().unwrap().set_license(&token, &lic, verified);
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .audit(Some(user.id), "license.install", &lic.edition);
+    Redirect::to("/~admin/license").into_response()
+}
+
+#[derive(Deserialize)]
+struct HeartbeatForm {
+    name: String,
+}
+
+async fn cluster_heartbeat(
+    State(s): State<AppState>,
+    axum::Json(f): axum::Json<HeartbeatForm>,
+) -> Response {
+    let name = if f.name.trim().is_empty() {
+        "unnamed".to_string()
+    } else {
+        f.name.trim().to_string()
+    };
+    match s.db.lock().unwrap().cluster_heartbeat(&name) {
+        Ok(()) => axum::Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn cluster_page(State(s): State<AppState>, headers: HeaderMap) -> Html<String> {
+    let user = current_user(&s, &headers);
+    let nodes = {
+        let db = s.db.lock().unwrap();
+        db.cluster_nodes().unwrap_or_default()
+    };
+    let leader = nodes
+        .first()
+        .map(|n| n.0.clone())
+        .unwrap_or_else(|| "(none)".into());
+    let rows: String = nodes
+        .iter()
+        .map(|(n, seen)| {
+            format!(
+                "<tr><td>{}</td><td>{}</td></tr>",
+                weld_web::esc(n),
+                weld_web::esc(seen)
+            )
+        })
+        .collect();
+    Html(weld_web::page("Cluster", user.as_ref().map(|u| u.name.as_str()),
+        &format!("<div class='card'><h1>Cluster</h1><p>Leader (first registered): <b>{}</b></p><p class='muted'>Nodes heartbeat via <code>POST /cluster/heartbeat</code>. Full proxy routing/replication is an EE follow-up (see docs/spec/ee.md).</p><table><tbody>{rows}</tbody></table></div>", weld_web::esc(&leader))))
+}
+
+fn dir_size(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                total += dir_size(&p);
+            } else if let Ok(m) = e.metadata() {
+                total += m.len();
+            }
+        }
+    }
+    total
+}
+
+async fn storage_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let root = s
+        .data_dir
+        .join("site")
+        .join("projects")
+        .join(p.id.to_string());
+    let size = dir_size(&root);
+    let quota = {
+        let db = s.db.lock().unwrap();
+        db.project_quota(p.id).unwrap_or(0)
+    };
+    let body = format!(
+        "<div class='card'><h1>Storage — {}</h1><p>Used: {} bytes · quota: {}</p>\
+<form method='post' action='/projects/{}/~storage/quota'><input name='quota_bytes' type='number' value='{}'><button>Set quota (0 = unlimited)</button></form>\
+<form method='post' action='/projects/{}/~storage/cleanup'><button>Clean failed-build artifacts</button></form>\
+<p><a href='/projects/{}/~packages'>Packages</a> · <a href='/projects/{}/~builds'>Builds</a></p></div>",
+        weld_web::esc(&p.path),
+        size,
+        if quota == 0 { "unlimited".to_string() } else { quota.to_string() },
+        weld_web::esc(&p.path),
+        quota,
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Storage",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct QuotaForm {
+    quota_bytes: i64,
+}
+
+async fn storage_quota(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<QuotaForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    match lookup_project(&s, &name) {
+        Ok(p) => {
+            let _ =
+                s.db.lock()
+                    .unwrap()
+                    .set_project_quota(p.id, f.quota_bytes.max(0));
+            Redirect::to(&format!("/projects/{}/~storage", p.path)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn storage_cleanup(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let failed: Vec<i64> = {
+        let db = s.db.lock().unwrap();
+        db.list_builds(Some(p.id), None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b.status == "failed" || b.status == "cancelled")
+            .map(|b| b.id)
+            .collect()
+    };
+    let mut freed = 0u64;
+    for id in &failed {
+        let dir = s
+            .data_dir
+            .join("site")
+            .join("projects")
+            .join(p.id.to_string())
+            .join("builds")
+            .join(format!("{id}-artifacts"));
+        freed += dir_size(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = s.db.lock().unwrap().audit(
+        Some(user.id),
+        "storage.cleanup",
+        &format!("{} ({} bytes)", p.path, freed),
+    );
+    Redirect::to(&format!("/projects/{}/~storage", p.path)).into_response()
+}
+
+fn gadget_html(s: &AppState, gadget: &str) -> String {
+    let db = s.db.lock().unwrap();
+    match gadget.trim() {
+        "open-issues" => format!(
+            "<div class='card'><h3>Open issues</h3><p>{}</p></div>",
+            db.list_issues(None)
+                .map(|v| v.iter().filter(|i| i.state != "Closed").count())
+                .unwrap_or(0)
+        ),
+        "open-pulls" => format!(
+            "<div class='card'><h3>Open pull requests</h3><p>{}</p></div>",
+            db.list_pulls(None)
+                .map(|v| v.iter().filter(|p| p.state == "open").count())
+                .unwrap_or(0)
+        ),
+        "builds" => {
+            let builds = db.list_builds(None, None).unwrap_or_default();
+            let total = builds.len();
+            let ok = builds.iter().filter(|b| b.status == "success").count();
+            format!("<div class='card'><h3>Builds</h3><p>{ok}/{total} successful</p></div>")
+        }
+        "projects" => format!(
+            "<div class='card'><h3>Projects</h3><p>{}</p></div>",
+            db.list_projects().map(|v| v.len()).unwrap_or(0)
+        ),
+        other if !other.is_empty() => format!(
+            "<div class='card'><h3>{}</h3><p class='muted'>unknown gadget</p></div>",
+            weld_web::esc(other)
+        ),
+        _ => String::new(),
+    }
+}
+
+async fn dashboards_page(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = current_user(&s, &headers);
+    let ee = ee_is_active(&s);
+    let mut body = String::from("<div class='card'><h1>Dashboard</h1>");
+    for g in ["projects", "open-issues", "open-pulls", "builds"] {
+        body.push_str(&gadget_html(&s, g));
+    }
+    body.push_str("</div>");
+    if let Some(u) = &user {
+        let custom = {
+            let db = s.db.lock().unwrap();
+            db.list_dashboards(u.id).unwrap_or_default()
+        };
+        if !ee && !custom.is_empty() {
+            body.push_str("<div class='card'><h2>Custom dashboards</h2><p>An active EE license is required to view custom dashboards.</p></div>");
+        }
+        for d in &custom {
+            body.push_str(&format!(
+                "<div class='card'><h2>{}</h2><p class='muted'>gadgets: {}</p>",
+                weld_web::esc(&d.name),
+                weld_web::esc(&d.gadgets)
+            ));
+            if ee {
+                for g in d.gadgets.split(',') {
+                    body.push_str(&gadget_html(&s, g));
+                }
+            }
+            body.push_str("</div>");
+        }
+        body.push_str(&format!(
+            "<div class='card'><h2>New custom dashboard{}</h2><form method='post' action='/~dashboards'>\
+<div class='row'><label>Name</label><input name='name' required></div>\
+<div class='row'><label>Gadgets (comma list: projects,open-issues,open-pulls,builds)</label><input name='gadgets'></div>\
+<button>Create dashboard</button></form></div>",
+            if ee { "" } else { " (requires EE license)" }
+        ));
+    }
+    Html(weld_web::page(
+        "Dashboards",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct DashboardForm {
+    name: String,
+    gadgets: String,
+}
+
+async fn dashboard_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<DashboardForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    if !ee_is_active(&s) {
+        return err_page(
+            &s,
+            &headers,
+            "Custom dashboards require an active EE license (see /~admin/license).",
+        )
+        .into_response();
+    }
+    let _ =
+        s.db.lock()
+            .unwrap()
+            .create_dashboard(user.id, f.name.trim(), &f.gadgets);
+    Redirect::to("/~dashboards").into_response()
+}
+
+async fn audit_page(State(s): State<AppState>, headers: HeaderMap) -> Html<String> {
+    let user = current_user(&s, &headers);
+    let rows_data = {
+        let db = s.db.lock().unwrap();
+        db.audit_log().unwrap_or_default()
+    };
+    let rows: String = rows_data
+        .iter()
+        .map(|e| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                e.created_at,
+                e.user_id
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                weld_web::esc(&e.action),
+                weld_web::esc(&e.target)
+            )
+        })
+        .collect();
+    Html(weld_web::page(
+        "Audit",
+        user.as_ref().map(|u| u.name.as_str()),
+        &format!("<div class='card'><h1>Audit log</h1><table><tbody>{rows}</tbody></table></div>"),
+    ))
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -3888,6 +4316,14 @@ fn router(state: AppState) -> Router {
         .route("/api/pulls", get(api_pulls))
         .route("/api/builds", get(api_builds))
         .route("/api/builds/run", post(api_build_run))
+        .route("/~admin/license", get(license_page).post(license_save))
+        .route("/cluster/heartbeat", post(cluster_heartbeat))
+        .route("/~cluster", get(cluster_page))
+        .route("/projects/{name}/~storage", get(storage_page))
+        .route("/projects/{name}/~storage/quota", post(storage_quota))
+        .route("/projects/{name}/~storage/cleanup", post(storage_cleanup))
+        .route("/~dashboards", get(dashboards_page).post(dashboard_create))
+        .route("/~admin/audit", get(audit_page))
         .route("/~code-search/text", get(code_search_text))
         .route("/~code-search/files", get(code_search_files))
         .route("/~code-search/symbols", get(code_search_symbols))
@@ -3970,6 +4406,12 @@ async fn main() {
             db_path.display()
         );
         return;
+    }
+
+    // Register this node in the cluster table (first registered = leader).
+    {
+        let node_name = std::env::var("WELD_NODE_NAME").unwrap_or_else(|_| "local-1".to_string());
+        let _ = db.cluster_heartbeat(&node_name);
     }
 
     let state = AppState {

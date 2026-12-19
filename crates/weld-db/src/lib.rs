@@ -10,6 +10,7 @@ pub const MIGRATION_0004: &str = include_str!("../migrations/0004_builds.sql");
 pub const MIGRATION_0005: &str = include_str!("../migrations/0005_packages.sql");
 pub const MIGRATION_0006: &str = include_str!("../migrations/0006_workspaces.sql");
 pub const MIGRATION_0007: &str = include_str!("../migrations/0007_ai.sql");
+pub const MIGRATION_0008: &str = include_str!("../migrations/0008_ee.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -74,6 +75,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0007)
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0008)
             .map_err(|e| e.to_string())
     }
 
@@ -1130,6 +1134,190 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredLicense {
+    pub token: String,
+    pub holder: String,
+    pub edition: String,
+    pub seats: i64,
+    pub expires_unix: i64,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub action: String,
+    pub target: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Dashboard {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub gadgets: String,
+}
+
+impl Db {
+    pub fn license(&self) -> Result<StoredLicense, String> {
+        self.conn
+            .query_row(
+                "SELECT token,holder,edition,seats,expires_unix,verified FROM license WHERE id=1",
+                [],
+                |r| {
+                    Ok(StoredLicense {
+                        token: r.get(0)?,
+                        holder: r.get(1)?,
+                        edition: r.get(2)?,
+                        seats: r.get(3)?,
+                        expires_unix: r.get(4)?,
+                        verified: r.get::<_, i64>(5)? != 0,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())
+    }
+    pub fn set_license(
+        &self,
+        token: &str,
+        lic: &weld_license::License,
+        verified: bool,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO license(id,token,holder,edition,seats,expires_unix,verified) VALUES(1,?1,?2,?3,?4,?5,?6) \
+                 ON CONFLICT(id) DO UPDATE SET token=?1,holder=?2,edition=?3,seats=?4,expires_unix=?5,verified=?6",
+                params![token, lic.holder, lic.edition, lic.seats as i64, lic.expires_unix, verified as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn now_unix(&self) -> i64 {
+        self.conn
+            .query_row("SELECT CAST(strftime('%s','now') AS INTEGER)", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0)
+    }
+    pub fn cluster_heartbeat(&self, name: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO cluster_nodes(name) VALUES(?1) ON CONFLICT(name) DO UPDATE SET last_seen_at=datetime('now')",
+                params![name],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn cluster_nodes(&self) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name,last_seen_at FROM cluster_nodes ORDER BY created_at")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn create_dashboard(
+        &self,
+        user_id: i64,
+        name: &str,
+        gadgets: &str,
+    ) -> Result<Dashboard, String> {
+        self.conn
+            .execute(
+                "INSERT INTO dashboards(user_id,name,gadgets) VALUES(?1,?2,?3)",
+                params![user_id, name, gadgets],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Dashboard {
+            id: self.conn.last_insert_rowid(),
+            user_id,
+            name: name.to_string(),
+            gadgets: gadgets.to_string(),
+        })
+    }
+    pub fn list_dashboards(&self, user_id: i64) -> Result<Vec<Dashboard>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,user_id,name,gadgets FROM dashboards WHERE user_id=?1 ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(Dashboard {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    name: r.get(2)?,
+                    gadgets: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn set_project_quota(&self, project_id: i64, quota_bytes: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO project_quotas(project_id,quota_bytes) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET quota_bytes=?2",
+                params![project_id, quota_bytes],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn project_quota(&self, project_id: i64) -> Result<i64, String> {
+        let v: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT quota_bytes FROM project_quotas WHERE project_id=?1",
+                params![project_id],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(v.unwrap_or(0))
+    }
+    pub fn audit(&self, user_id: Option<i64>, action: &str, target: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO audit_log(user_id,action,target) VALUES(?1,?2,?3)",
+                params![user_id, action, target],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn audit_log(&self) -> Result<Vec<AuditEntry>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,user_id,action,target,created_at FROM audit_log ORDER BY id DESC LIMIT 200")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AuditEntry {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    action: r.get(2)?,
+                    target: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 }
 
