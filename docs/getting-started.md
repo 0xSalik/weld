@@ -4,12 +4,13 @@
 
 - `git` on `PATH` at runtime (Weld shells out to `git` for pack
   operations and refuses to start without it).
-- To build from source: Rust 1.89+ (`rustup` recommended).
+- To build from source: Rust 1.89+ (`rustup` recommended) and [Bun](https://bun.sh) (builds the embedded web UI).
 
 ## Build and run
 
 ```bash
 git clone https://github.com/0xSalik/weld.git && cd weld
+bun install --cwd ui && bun run --cwd ui build   # web UI, embedded into the server binary
 cargo build --release --workspace
 ./target/release/weld check     # verifies git + database
 ./target/release/weld           # http://127.0.0.1:6610, SSH on 6611
@@ -27,7 +28,7 @@ docker run -p 6610:6610 -p 6611:6611 -v weld-data:/var/lib/weld weld
 1. Open <http://127.0.0.1:6610> and **Sign up**. The first account becomes
    the instance admin.
 2. Optional hardening (recommended): enable two-factor authentication and
-   register an SSH key and/or a GPG key under **Profile** (`/~profile`).
+   register an SSH key and/or a GPG key under **Profile** (`/profile`).
 3. Create a project: **Projects → New project**. A bare repository is
    created at `<data>/site/projects/<id>.git`.
 4. Add a CI pipeline (optional): open the project, use the

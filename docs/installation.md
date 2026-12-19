@@ -3,12 +3,14 @@
 ## From source (recommended)
 
 ```bash
+bun install --cwd ui && bun run --cwd ui build   # web UI first (embedded via rust-embed)
 cargo build --release --workspace
 # artifacts: target/release/weld, target/release/weld-agent, target/release/tod
 ```
 
-The server binary is a single static-ish executable (~11 MB). Runtime
-dependency: the `git` binary on `PATH`.
+The server binary is a single static-ish executable (~14 MB including
+the embedded web UI). [Bun](https://bun.sh) is required only at build
+time; runtime dependency: the `git` binary on `PATH`.
 
 ## Docker
 

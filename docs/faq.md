@@ -30,11 +30,13 @@ Repositories via `weld import`, database contents (users without
 passwords, projects, issues, PRs) via `weld import-backup`. See
 [Migration](migration.md).
 
-**Why server-rendered HTML instead of a SPA?**
-Startup, memory, and operational simplicity: the whole server is one
-~11 MB binary idling at ~11 MB RAM, with no Node toolchain or asset
-pipeline. Interactivity (palette, terminals, live logs) is layered on
-with small vanilla-JS islands.
+**Why a SvelteKit SPA embedded in the binary?**
+Interactive parity (command palette, live build logs, PTY terminal,
+boards) is far easier to maintain in one component model. It costs
+nothing at runtime: the built UI is embedded into the same single
+binary via `rust-embed` — still one process, no Node at runtime. Bun
+is only needed when building from source (see
+[Installation](installation.md#from-source-recommended)).
 
 **Where are the design decisions recorded?**
 [Architecture](architecture.md) summarises the key ones (SQLite, system

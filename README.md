@@ -2,14 +2,14 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.85%2B-orange)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
-![Tests](https://img.shields.io/badge/tests-17%20passing-brightgreen)
-![Single binary](https://img.shields.io/badge/server%20binary-11MB-blue)
+![Tests](https://img.shields.io/badge/tests-21%20passing-brightgreen)
+![Single binary](https://img.shields.io/badge/server%20binary-14MB-blue)
 
 **Weld** is a self-hosted Git platform written in Rust: Git hosting (HTTP + SSH),
 pull requests and code review, issues/Kanban/time tracking, CI/CD with agents,
 package registries, code search, workspaces with a browser terminal (real PTY), wiki,
 and AI/MCP tooling — in **one standard build with no editions**, embedded
-SQLite by default, ~11 MB idle RAM, and a 0.1–0.5 s cold start.
+SQLite by default, ~8 MB idle RSS, and a ~0.03 s cold start (measured; see [Benchmarks](#benchmarks)).
 
 Weld is a from-scratch Rust replacement for **OneDev** — the Java-based
 personal/small-team Git server. It is buildspec-compatible with
@@ -47,18 +47,20 @@ REST shapes, so existing pipelines and clients keep working.
 | **CI/CD** | `.onedev-buildspec.yml` (jobs, steps, templates + cross-project imports, matrix fan-out, cache steps, secrets/properties substitution), push/PR/cron triggers, server-shell / server-docker / agent / Kubernetes executors, badges, JUnit/Cobertura/Markdown reports, log streaming |
 | **Agents** | Separate `weld-agent` binary: register → claim build → download archive → run locally → report log/status |
 | **Search** | Text (regex via `git grep`), files, symbols; trigram extraction helper; project stats with language bar; command palette (⌘K) |
-| **Packages** | Generic content-addressed blob store (sha256 dedup), Docker/OCI v2 (blob/manifest/tags with digest checks), Maven (metadata + sha1/md5 sidecars), NuGet v3 (push parses `.nuspec`), Helm repo, Cargo sparse index + real `cargo publish`, npm/PyPI indexes |
+| **Packages** | Generic content-addressed blob store (sha256 dedup), Docker/OCI v2 (blob/manifest/tags with digest checks), Maven (metadata + sha1/md5 sidecars), NuGet v3 (push parses `.nuspec`), Helm repo, Cargo sparse index + real `cargo publish`, npm/PyPI indexes, RubyGems (specs index + gem download, multipart push) |
 | **Workspaces** | Per-branch clone workspaces with setup commands, start/stop/delete lifecycle, browser terminal (real PTY) over WebSocket |
-| **AI** | OpenAI-compatible chat (`/~ai`) with a 3-round tool-calling loop over platform tools, MCP server (`POST /mcp`), `tod` CLI, shipped agent-skill docs in this repo's history notes |
+| **AI** | OpenAI-compatible chat (`/~ai`) with a 3-round tool-calling loop over platform tools, MCP server (`POST /mcp`), `tod` CLI, agent-operation docs in `docs/agents.md` |
 | **Platform** | Users/groups/admin, access tokens, TOTP 2FA, password reset (+SMTP), OIDC SSO (RS256-verified), SSH keys, GPG keys, notifications inbox, webhooks (HMAC-signed), audit log, cluster node registry + heartbeat, storage usage/quotas/cleanup, dashboards + gadgets |
 
 ## Quickstart
 
-Prerequisites: Rust 1.85+ (to build) and `git` on `PATH` at runtime
-(the server shells out to `git` for pack operations and checks at startup).
+Prerequisites: Rust 1.85+ and Bun (both only to build; Bun builds the
+embedded web UI first), plus `git` on `PATH` at runtime (the server
+shells out to `git` for pack operations and checks at startup).
 
 ```bash
 git clone <this-repo> weld && cd weld
+bun install --cwd ui && bun run --cwd ui build   # SvelteKit UI -> ui/build (embedded)
 cargo build --release --workspace        # weld (server), weld-agent, tod
 ./target/release/weld check              # verifies git + database
 ./target/release/weld                    # http://127.0.0.1:6610  (SSH on 6611)
@@ -69,7 +71,7 @@ create a project, then clone/push:
 
 ```bash
 git clone http://alice:YOUR_PASSWORD@localhost:6610/projects/demo.git
-# or over SSH (register your key at /~profile first):
+# or over SSH (register your key at /profile first):
 git clone ssh://git@localhost:6611/demo.git
 ```
 
@@ -188,7 +190,7 @@ stepTemplates:
     command: "rustc --version"
 ```
 
-A GUI editor at `/projects/<name>/~ci` writes the same file (and suggests a
+A GUI editor at `/projects/<name>/ci` writes the same file (and suggests a
 default job from detected project files: Cargo/Maven/Node/Go/Python/Make).
 
 ## Package registries
@@ -202,6 +204,7 @@ default job from detected project files: Cargo/Maven/Node/Go/Python/Make).
 | Helm | `PUT /helm/<p>/api/charts?name=&version=` or OCI push | `GET /helm/<p>/index.yaml` | chartmuseum-style |
 | Cargo | **real `cargo publish`** against `/cargo/<p>/` sparse index | sparse index + `/api/v1/crates/<n>/<v>/download` | publish token = `username:password` |
 | npm / PyPI | generic PUT with `format=npm|pypi` | index endpoints under `/~packages/` | |
+| RubyGems | `POST /gems/<p>/api/v1/gems` (multipart `.gem` upload) | specs indexes (`specs.4.8.gz` etc.) + `GET /gems/<p>/gems/<file>` | verified with the real `gem` client (list/install); some old rubygems clients have a multipart boundary bug |
 
 ## API, MCP and the `tod` CLI
 
@@ -241,6 +244,7 @@ All configuration is environment-driven; dynamic settings live in the DB.
 | `WELD_OIDC_ISSUER` / `WELD_OIDC_CLIENT_ID` / `WELD_OIDC_CLIENT_SECRET` | _(unset)_ | SSO (unset disables the SSO button) |
 | `WELD_OIDC_REDIRECT_URI` | derived from `Host` | SSO callback override |
 | `WELD_SMTP_HOST` / `PORT` / `USER` / `PASS` / `FROM` | _(unset)_ | Password-reset email |
+| `WELD_IMAP_HOST` / `PORT` / `USER` / `PASS` / `INTERVAL_SECS` | _(unset)_ / `143` / `60` | Service-desk inbound-mail polling (plain IMAP4) |
 | `WELD_SHOW_RESET_LINKS` | `0` | Dev-only: show reset links in the UI |
 | `WELD_CLONE_HOST` | `127.0.0.1` | Hostname pods use to clone repos (e.g. `host.docker.internal` for kind) |
 
@@ -265,32 +269,42 @@ installation's data tree; database contents are not migrated).
 ## Benchmarks
 
 Measured on the same machine (Apple Silicon, December 2026), release builds,
-shortly after an idle boot with one small project. Java numbers are from the
-reference Java server (v17.2.12, built from source, embedded HSQLDB demo DB,
-default JVM settings).
+shortly after an idle boot with one small project. The Java numbers are from
+the original baseline run against the reference Java server (v17.2.12, built
+from source, embedded HSQLDB demo DB, default JVM settings). The Weld numbers
+were re-measured on 19 Dec 2026 against the current release binary (with the
+SvelteKit UI embedded) using the identical git workload; the git code paths
+are unchanged since the baseline, and the re-run confirms it (clone/push
+within run variance).
 
 | Metric | Weld (Rust) | OneDev 17.2.12 (Java) |
 |---|---|---|
-| Cold start to first HTTP 200 | **0.1–0.5 s** | 16.6 s |
-| Idle RSS | **~11 MB** (7.6 MB in an earlier run) | **708 MB** |
-| Release binary | **11 MB** (server) | — (multi-jar distribution) |
-| `GET /~projects` (authenticated, median of 20) | **0.3 ms** (lighter page) | 76 ms |
-| `GET /` (median of 10–20) | **0.3 ms** | 2 ms unauthenticated / 83 ms authenticated |
-| `GET /projects/<p>/~files` (300 files) | 12 ms | — |
-| Clone 300-file repo (~8 MB worktree, median of 3) | **0.14 s** | 0.33 s |
-| Seed push (~8 MB) | 0.80 s | **0.40 s** |
-| Incremental push (1 file) | **0.16 s** | 0.29 s |
+| Cold start to first HTTP 200 | **~0.03 s** (0.1–0.5 s across earlier runs/machines) | 16.6 s |
+| Idle RSS | **~8 MB** (8.2 MB measured shortly after boot + signup + one project) | **708 MB** |
+| Release binary | **14.3 MB** (14,279,248 bytes; server incl. embedded UI) | — (multi-jar distribution) |
+| `GET /api/projects` (authenticated, median of 20) | **0.46 ms**¹ | 76 ms¹ (Java HTML page) |
+| `GET /` (SPA shell, median of 20) | **0.45 ms**¹ | 2 ms unauthenticated / 83 ms authenticated¹ |
+| Clone 300-file repo (~8 MB worktree, median of 3) | **0.15 s** | 0.33 s |
+| Seed push (~8 MB) | 0.75 s | **0.40 s** |
+| Incremental push (1 file) | **0.14 s** | 0.29 s |
 
-Caveats, honestly: page weights differ (Weld pages are intentionally lean);
-the seed-push number favours Java on this run while clones/incremental
-favours Weld; all workloads are local-loopback and small. The Java
-product advertises running medium projects on a **1-core / 2 GB** box and
-publishes comparisons against GitLab (faster git push, ~50% less memory) —
-Weld's targets are an order of magnitude below that sizing: idle RSS in the
-tens of MB and useful operation on 1 vCPU / 512 MB for personal use.
+¹ Page-weight caveat: Weld's `GET /` serves a static embedded SPA shell and
+the data comes from the JSON API, while the Java column is full server-
+rendered pages — so the page-latency rows mostly compare rendering models,
+not the frameworks. Memory, startup, and git numbers are like-for-like
+workloads. Honestly: the seed-push number favours Java; clones and
+incremental pushes favour Weld; all workloads are local-loopback and small.
 
-Reproduce: `bash scripts/smoke.sh` for the functional smoke test; startup
-and RSS can be re-measured with `time` + `ps` around `./target/release/weld`.
+The Java product advertises running medium projects on a **1-core / 2 GB**
+box and publishes comparisons against GitLab (faster git push, ~50% less
+memory) — Weld's targets are an order of magnitude below that sizing:
+single-digit-MB idle RSS and useful operation on 1 vCPU / 512 MB for
+personal use.
+
+Reproduce: `bun install --cwd ui && bun run --cwd ui build && cargo build
+--release --workspace`, then `bash scripts/smoke.sh` (functional smoke);
+startup and RSS can be re-measured by polling `/healthz` and sampling `ps`
+around `./target/release/weld`.
 
 ## Importing / migrating
 
@@ -306,8 +320,9 @@ and RSS can be re-measured with `time` + `ps` around `./target/release/weld`.
 ## Development
 
 ```bash
+bun install --cwd ui && bun run --cwd ui build   # UI first: the server embeds ui/build
 cargo build --workspace
-cargo test --workspace                 # unit tests (parsers, db, git, ci, query, search)
+cargo test --workspace                 # 21 unit tests (parsers, db, git, ci, query, search)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -357,9 +372,9 @@ re-running them is safe on existing databases.
   Dovecot on macOS needs system users/groups this environment lacks.
 - Code search runs `git grep` per query (no persistent index) and symbol
   search is regex-based (no tree-sitter grammars).
-- CI: no matrix *services* sidecars, step-template *imports* from
-  templates are supported but `property:` interpolation beyond simple
-  substitution is minimal; secrets are not forwarded to agents.
+- CI: no matrix *services* sidecars; `property:` interpolation in run
+  commands is simple `@name@` substitution; secrets are not forwarded
+  to agents.
 - Database contents of a previous installation are not migrated by the
   importer (repositories only).
 
