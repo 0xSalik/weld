@@ -161,6 +161,8 @@ pub fn show_revision(repo: &Path, rev: &str) -> Result<String, String> {
 
 /// Commit a single file through the web UI: clone bare repo to a temp dir,
 /// write the file, commit, push back to the default branch.
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn commit_file(
     bare: &Path,
     path: &str,
@@ -195,7 +197,12 @@ pub fn commit_file_bytes(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!("weld-commit-{}-{nonce}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!(
+        "weld-commit-{}-{}-{}",
+        std::process::id(),
+        nonce,
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let work = tmp.join("work");
     let cleanup = |tmp: &Path| {
         let _ = std::fs::remove_dir_all(tmp);
@@ -276,7 +283,12 @@ pub fn merge_pull(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!("weld-merge-{}-{nonce}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!(
+        "weld-merge-{}-{}-{}",
+        std::process::id(),
+        nonce,
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let work = tmp.join("work");
     let result = (|| -> Result<(), String> {
         let out = Command::new("git")

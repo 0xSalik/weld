@@ -562,6 +562,8 @@ async fn pull_create(
     };
     match created {
         Ok(pr) => {
+            let src = pr.source_branch.clone();
+            let _ = enqueue_triggered(&s, &p, &src, "", TriggerKind::PullOpened);
             Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
         }
         Err(e) => err_page(&s, &headers, &e).into_response(),
@@ -748,6 +750,13 @@ async fn pull_merge(
             ) {
                 Ok(()) => {
                     let _ = s.db.lock().unwrap().set_pull_state(pr.id, "merged");
+                    let _ = enqueue_triggered(
+                        &s,
+                        &p,
+                        &pr.source_branch.clone(),
+                        "",
+                        TriggerKind::PullMerged,
+                    );
                     Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number))
                         .into_response()
                 }
@@ -767,6 +776,13 @@ async fn pull_discard(
     match lookup_pull(&s, &name, number) {
         Ok((p, pr)) => {
             let _ = s.db.lock().unwrap().set_pull_state(pr.id, "discarded");
+            let _ = enqueue_triggered(
+                &s,
+                &p,
+                &pr.source_branch.clone(),
+                "",
+                TriggerKind::PullDiscarded,
+            );
             Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
         }
         Err(e) => err_page(&s, &headers, &e).into_response(),
@@ -1507,6 +1523,120 @@ fn read_build_log(data_dir: &std::path::Path, project_id: i64, build_id: i64) ->
     std::fs::read_to_string(build_log_path(data_dir, project_id, build_id)).unwrap_or_default()
 }
 
+fn parse_build_params(s: &str) -> std::collections::BTreeMap<String, String> {
+    s.split(';')
+        .filter_map(|part| part.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn format_build_params(m: &std::collections::BTreeMap<String, String>) -> String {
+    m.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Templates from spec imports (other projects) plus local templates (local wins).
+fn resolve_templates(
+    state: &AppState,
+    spec: &weld_ci::BuildSpec,
+) -> std::collections::HashMap<String, Vec<weld_ci::Step>> {
+    let mut map: std::collections::HashMap<String, Vec<weld_ci::Step>> =
+        std::collections::HashMap::new();
+    for import in &spec.imports {
+        let pid = {
+            let db = state.db.lock().unwrap();
+            db.list_projects()
+                .unwrap_or_default()
+                .iter()
+                .find(|pr| pr.path == import.project_path)
+                .map(|pr| pr.id)
+        };
+        let Some(pid) = pid else { continue };
+        let bare = weld_git::bare_path(&state.data_dir, pid);
+        let rev = import
+            .revision
+            .clone()
+            .unwrap_or_else(|| weld_git::default_branch(&bare));
+        let text = weld_git::show_file(&bare, &rev, ".onedev-buildspec.yml").unwrap_or_default();
+        if let Ok(imported) = weld_ci::parse_buildspec(&text) {
+            for (k, v) in weld_ci::template_map(&imported) {
+                map.entry(k).or_insert(v);
+            }
+        }
+    }
+    for (k, v) in weld_ci::template_map(spec) {
+        map.insert(k, v);
+    }
+    map
+}
+
+/// Enqueue one build per matrix combination for a job. Returns builds created.
+fn enqueue_job_matrix(
+    state: &AppState,
+    project_id: i64,
+    job: &weld_ci::Job,
+    branch: &str,
+    commit_oid: &str,
+    executor: &str,
+) -> usize {
+    let mut created = 0;
+    for combo in weld_ci::expand_matrix(job) {
+        let params = format_build_params(&combo);
+        let built = {
+            let db = state.db.lock().unwrap();
+            db.create_build(project_id, &job.name, branch, commit_oid, executor, &params)
+        };
+        if let Ok(b) = built {
+            if executor != "agent" {
+                spawn_server_build(state.clone(), b);
+            }
+            created += 1;
+        }
+    }
+    created
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TriggerKind {
+    Push,
+    PullOpened,
+    PullUpdated,
+    PullMerged,
+    PullDiscarded,
+}
+
+/// Enqueue builds for jobs whose triggers match this event. Returns count.
+fn enqueue_triggered(
+    state: &AppState,
+    project: &weld_db::Project,
+    branch: &str,
+    commit_oid: &str,
+    kind: TriggerKind,
+) -> usize {
+    let bare = weld_git::bare_path(&state.data_dir, project.id);
+    let spec_text = weld_git::show_file(&bare, "HEAD", ".onedev-buildspec.yml").unwrap_or_default();
+    let spec = match weld_ci::parse_buildspec(&spec_text) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let mut count = 0;
+    for job in &spec.jobs {
+        let matched = match kind {
+            TriggerKind::Push => weld_ci::triggered_on(job, branch),
+            TriggerKind::PullOpened => weld_ci::triggered_on_pull_request(job, "opened"),
+            TriggerKind::PullUpdated => weld_ci::triggered_on_pull_request(job, "updated"),
+            TriggerKind::PullMerged => weld_ci::triggered_on_pull_request(job, "merged"),
+            TriggerKind::PullDiscarded => weld_ci::triggered_on_pull_request(job, "discarded"),
+        };
+        if matched {
+            count += enqueue_job_matrix(state, project.id, job, branch, commit_oid, "server-shell");
+        }
+    }
+    count
+}
+
 fn spawn_server_build(state: AppState, build: weld_db::Build) {
     tokio::spawn(async move {
         let bare = weld_git::bare_path(&state.data_dir, build.project_id);
@@ -1521,6 +1651,8 @@ fn spawn_server_build(state: AppState, build: weld_db::Build) {
                         .unwrap()
                         .set_build_status(build.id, "running");
                     let job = job.clone();
+                    let templates = resolve_templates(&state, &spec);
+                    let params = parse_build_params(&build.parameters);
                     let bare2 = bare.clone();
                     let branch = build.branch.clone();
                     let arts = state
@@ -1532,8 +1664,28 @@ fn spawn_server_build(state: AppState, build: weld_db::Build) {
                         .join(format!("{}-artifacts", build.id));
                     let exec = weld_ci::Executor::parse(&build.executor);
                     let number = build.number;
+                    let cache_dir = state
+                        .data_dir
+                        .join("site")
+                        .join("projects")
+                        .join(build.project_id.to_string())
+                        .join("cache");
+                    let proj_path = {
+                        let db = state.db.lock().unwrap();
+                        db.list_projects()
+                            .unwrap_or_default()
+                            .iter()
+                            .find(|pr| pr.id == build.project_id)
+                            .map(|pr| pr.path.clone())
+                            .unwrap_or_default()
+                    };
+                    let clone_url =
+                        format!("http://127.0.0.1:{}/projects/{}.git", state.port, proj_path);
                     let result = tokio::task::spawn_blocking(move || {
-                        weld_ci::run_job_on_bare(&bare2, &branch, &job, &arts, exec, number)
+                        weld_ci::run_job_on_bare(
+                            &bare2, &branch, &job, &arts, exec, number, &params, &templates,
+                            &cache_dir, &clone_url,
+                        )
                     })
                     .await
                     .unwrap_or((false, "executor panicked".to_string()));
@@ -1656,18 +1808,37 @@ async fn build_run(
     } else {
         f.executor.trim().to_string()
     };
-    let created = {
-        let db = s.db.lock().unwrap();
-        db.create_build(p.id, f.job_name.trim(), &branch, &oid, &executor)
-    };
-    match created {
-        Ok(b) => {
-            if executor != "agent" {
-                spawn_server_build(s.clone(), b.clone());
+    // Expand matrix (if the job defines one) into one build per combination.
+    let spec_text = weld_git::show_file(&bare, "HEAD", ".onedev-buildspec.yml").unwrap_or_default();
+    let combos: Vec<std::collections::BTreeMap<String, String>> =
+        weld_ci::parse_buildspec(&spec_text)
+            .ok()
+            .and_then(|spec| {
+                weld_ci::job_named(&spec, f.job_name.trim()).map(weld_ci::expand_matrix)
+            })
+            .unwrap_or_else(|| vec![std::collections::BTreeMap::new()]);
+    let mut first_id: Option<i64> = None;
+    for combo in &combos {
+        let params = format_build_params(combo);
+        let created = {
+            let db = s.db.lock().unwrap();
+            db.create_build(p.id, f.job_name.trim(), &branch, &oid, &executor, &params)
+        };
+        match created {
+            Ok(b) => {
+                if first_id.is_none() {
+                    first_id = Some(b.id);
+                }
+                if executor != "agent" {
+                    spawn_server_build(s.clone(), b);
+                }
             }
-            Redirect::to(&format!("/projects/{}/~builds/{}", p.path, b.id)).into_response()
+            Err(e) => return err_page(&s, &headers, &e).into_response(),
         }
-        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+    match first_id {
+        Some(id) => Redirect::to(&format!("/projects/{}/~builds/{id}", p.path)).into_response(),
+        None => err_page(&s, &headers, "no builds created").into_response(),
     }
 }
 
@@ -3429,21 +3600,37 @@ async fn api_build_run(
     let executor = f.executor.clone().unwrap_or_else(|| "server-shell".into());
     let bare = weld_git::bare_path(&s.data_dir, p.id);
     let oid = weld_git::head_oid(&bare);
-    let created = {
-        let db = s.db.lock().unwrap();
-        db.create_build(p.id, &f.job_name, &branch, &oid, &executor)
-    };
-    match created {
-        Ok(b) => {
-            if executor != "agent" {
-                spawn_server_build(s.clone(), b.clone());
+    let spec_text = weld_git::show_file(&bare, "HEAD", ".onedev-buildspec.yml").unwrap_or_default();
+    let combos: Vec<std::collections::BTreeMap<String, String>> =
+        weld_ci::parse_buildspec(&spec_text)
+            .ok()
+            .and_then(|spec| weld_ci::job_named(&spec, &f.job_name).map(weld_ci::expand_matrix))
+            .unwrap_or_else(|| vec![std::collections::BTreeMap::new()]);
+    let mut first: Option<weld_db::Build> = None;
+    for combo in &combos {
+        let params = format_build_params(combo);
+        let created = {
+            let db = s.db.lock().unwrap();
+            db.create_build(p.id, &f.job_name, &branch, &oid, &executor, &params)
+        };
+        match created {
+            Ok(b) => {
+                if first.is_none() {
+                    first = Some(b.clone());
+                }
+                if executor != "agent" {
+                    spawn_server_build(s.clone(), b);
+                }
             }
-            axum::Json(
-                serde_json::json!({"build_id": b.id, "number": b.number, "status": b.status}),
-            )
-            .into_response()
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+    match first {
+        Some(b) => axum::Json(
+            serde_json::json!({"build_id": b.id, "number": b.number, "status": b.status, "builds_created": combos.len()}),
+        )
+        .into_response(),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, "no builds created").into_response(),
     }
 }
 
@@ -3842,24 +4029,17 @@ async fn internal_push(
     let Some(p) = project else {
         return (StatusCode::NOT_FOUND, "project not found").into_response();
     };
-    let bare = weld_git::bare_path(&s.data_dir, p.id);
-    let spec_text = weld_git::show_file(&bare, &f.new, ".onedev-buildspec.yml").unwrap_or_default();
-    let spec = match weld_ci::parse_buildspec(&spec_text) {
-        Ok(sp) => sp,
-        Err(_) => return axum::Json(serde_json::json!({"triggered": 0})).into_response(),
+    let mut triggered = enqueue_triggered(&s, &p, branch, &f.new, TriggerKind::Push);
+    // PR update triggers: open PRs whose source branch was pushed.
+    let has_open_pr = {
+        let db = s.db.lock().unwrap();
+        db.list_pulls(Some(p.id))
+            .unwrap_or_default()
+            .iter()
+            .any(|pr| pr.state == "open" && pr.source_branch == branch)
     };
-    let mut triggered = 0;
-    for job in &spec.jobs {
-        if weld_ci::triggered_on(job, branch) {
-            let created = {
-                let db = s.db.lock().unwrap();
-                db.create_build(p.id, &job.name, branch, &f.new, "server-shell")
-            };
-            if let Ok(b) = created {
-                spawn_server_build(s.clone(), b);
-                triggered += 1;
-            }
-        }
+    if has_open_pr {
+        triggered += enqueue_triggered(&s, &p, branch, &f.new, TriggerKind::PullUpdated);
     }
     axum::Json(serde_json::json!({"triggered": triggered})).into_response()
 }
@@ -5360,6 +5540,57 @@ async fn cargo_publish(
     }
 }
 
+/// Periodically fire cron-scheduled jobs (minimum interval one minute).
+async fn cron_loop(state: AppState) {
+    let mut fired: std::collections::HashMap<(i64, String, String), i64> =
+        std::collections::HashMap::new();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let now = chrono::Utc::now().naive_utc();
+        let minute_key = now.and_utc().timestamp() / 60;
+        let projects = {
+            let db = state.db.lock().unwrap();
+            db.list_projects().unwrap_or_default()
+        };
+        for p in &projects {
+            let bare = weld_git::bare_path(&state.data_dir, p.id);
+            let spec_text =
+                weld_git::show_file(&bare, "HEAD", ".onedev-buildspec.yml").unwrap_or_default();
+            let Ok(spec) = weld_ci::parse_buildspec(&spec_text) else {
+                continue;
+            };
+            let default_branch = weld_git::default_branch(&bare);
+            let branches = weld_git::branches(&bare).unwrap_or_default();
+            let oid = weld_git::head_oid(&bare);
+            for job in &spec.jobs {
+                for trig in &job.triggers {
+                    let Some(expr) = trig.cron_expression() else {
+                        continue;
+                    };
+                    if !weld_ci::cron_matches(&expr, now).unwrap_or(false) {
+                        continue;
+                    }
+                    let key = (p.id, job.name.clone(), expr.clone());
+                    if fired.get(&key) == Some(&minute_key) {
+                        continue;
+                    }
+                    fired.insert(key, minute_key);
+                    let pattern = trig.branches_pattern();
+                    let branch = match pattern.as_deref() {
+                        None => default_branch.clone(),
+                        Some(pat) => branches
+                            .iter()
+                            .find(|b| weld_ci::patternset_matches(Some(pat), b, &default_branch))
+                            .cloned()
+                            .unwrap_or_else(|| default_branch.clone()),
+                    };
+                    enqueue_job_matrix(&state, p.id, job, &branch, &oid, "server-shell");
+                }
+            }
+        }
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -6162,6 +6393,7 @@ async fn main() {
         requests: Arc::new(Mutex::new(0)),
         port: cfg.port,
     };
+    tokio::spawn(cron_loop(state.clone()));
     let ssh_port: u16 = std::env::var("WELD_SSH_PORT")
         .ok()
         .and_then(|v| v.parse().ok())

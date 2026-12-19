@@ -143,7 +143,18 @@ fn execute(server: &str, token: &str, job: &serde_json::Value, spec_text: &str) 
             }
             Err(e) => return (false, format!("tar: {e}")),
         }
-        weld_ci::run_job_in_dir(job_def, &work, &arts, weld_ci::Executor::Agent, build_id)
+        let templates = weld_ci::template_map(&spec);
+        weld_ci::run_job_in_dir(
+            job_def,
+            &work,
+            &arts,
+            weld_ci::Executor::Agent,
+            build_id,
+            &std::collections::BTreeMap::new(),
+            &templates,
+            &tmp.join("cache"),
+            "",
+        )
     })();
     let _ = std::fs::remove_dir_all(&tmp);
     result

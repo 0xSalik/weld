@@ -761,6 +761,7 @@ pub struct Build {
     pub commit_oid: String,
     pub status: String,
     pub executor: String,
+    pub parameters: String,
 }
 
 #[derive(Debug, Clone)]
@@ -781,6 +782,7 @@ fn build_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Build> {
         commit_oid: r.get(5)?,
         status: r.get(6)?,
         executor: r.get(7)?,
+        parameters: r.get(8)?,
     })
 }
 
@@ -792,19 +794,20 @@ impl Db {
         branch: &str,
         commit_oid: &str,
         executor: &str,
+        parameters: &str,
     ) -> Result<Build, String> {
         // Build numbers are per-project sequential via a dedicated counter row
         // keyed by negative project id to avoid colliding with issue/PR numbers.
         let number = self.allocate_number(-project_id)?;
         self.conn.execute(
-            "INSERT INTO builds(project_id,number,job_name,branch,commit_oid,executor) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![project_id, number, job_name, branch, commit_oid, executor],
+            "INSERT INTO builds(project_id,number,job_name,branch,commit_oid,executor,parameters) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![project_id, number, job_name, branch, commit_oid, executor, parameters],
         ).map_err(|e| e.to_string())?;
         self.build_by_id(self.conn.last_insert_rowid())?
             .ok_or_else(|| "build vanished".into())
     }
     pub fn build_by_id(&self, id: i64) -> Result<Option<Build>, String> {
-        let mut stmt = self.conn.prepare("SELECT id,project_id,number,job_name,branch,commit_oid,status,executor FROM builds WHERE id=?1").map_err(|e| e.to_string())?;
+        let mut stmt = self.conn.prepare("SELECT id,project_id,number,job_name,branch,commit_oid,status,executor,parameters FROM builds WHERE id=?1").map_err(|e| e.to_string())?;
         let mut rows = stmt
             .query_map(params![id], build_from_row)
             .map_err(|e| e.to_string())?;
@@ -818,7 +821,7 @@ impl Db {
         project_id: Option<i64>,
         job_name: Option<&str>,
     ) -> Result<Vec<Build>, String> {
-        let mut stmt = self.conn.prepare("SELECT id,project_id,number,job_name,branch,commit_oid,status,executor FROM builds ORDER BY id DESC LIMIT 200").map_err(|e| e.to_string())?;
+        let mut stmt = self.conn.prepare("SELECT id,project_id,number,job_name,branch,commit_oid,status,executor,parameters FROM builds ORDER BY id DESC LIMIT 200").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], build_from_row)
             .map_err(|e| e.to_string())?;
@@ -838,7 +841,7 @@ impl Db {
         Ok(())
     }
     pub fn next_queued_agent_build(&self) -> Result<Option<Build>, String> {
-        let mut stmt = self.conn.prepare("SELECT id,project_id,number,job_name,branch,commit_oid,status,executor FROM builds WHERE status='queued' AND executor='agent' ORDER BY id LIMIT 1").map_err(|e| e.to_string())?;
+        let mut stmt = self.conn.prepare("SELECT id,project_id,number,job_name,branch,commit_oid,status,executor,parameters FROM builds WHERE status='queued' AND executor='agent' ORDER BY id LIMIT 1").map_err(|e| e.to_string())?;
         let mut rows = stmt
             .query_map([], build_from_row)
             .map_err(|e| e.to_string())?;

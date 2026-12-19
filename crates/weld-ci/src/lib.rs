@@ -15,6 +15,167 @@ pub struct BuildSpec {
     pub version: Option<u64>,
     #[serde(default)]
     pub jobs: Vec<Job>,
+    #[serde(default, rename = "stepTemplates")]
+    pub step_templates: Vec<StepTemplate>,
+    #[serde(default)]
+    pub imports: Vec<SpecImport>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct StepTemplate {
+    pub name: String,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SpecImport {
+    #[serde(default, rename = "projectPath")]
+    pub project_path: String,
+    #[serde(default)]
+    pub revision: Option<String>,
+}
+
+/// A job trigger: either a simple string ("push:main", "pull-request",
+/// "pull-request:merged", "cron:<expr>") or an old-style object
+/// ({type: BranchUpdateTrigger|ScheduleTrigger|PullRequestTrigger|..., branches, cronExpression}).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum TriggerSpec {
+    Simple(String),
+    Map {
+        #[serde(rename = "type", default)]
+        typ: String,
+        #[serde(default, rename = "cronExpression")]
+        cron_expression: Option<String>,
+        #[serde(default)]
+        branches: Option<String>,
+    },
+}
+
+impl TriggerSpec {
+    pub fn type_name(&self) -> String {
+        match self {
+            TriggerSpec::Simple(s) => s.clone(),
+            TriggerSpec::Map { typ, .. } => typ.clone(),
+        }
+    }
+    pub fn cron_expression(&self) -> Option<String> {
+        match self {
+            TriggerSpec::Simple(s) => s.strip_prefix("cron:").map(|v| v.to_string()),
+            TriggerSpec::Map {
+                cron_expression, ..
+            } => cron_expression.clone(),
+        }
+    }
+    pub fn branches_pattern(&self) -> Option<String> {
+        match self {
+            TriggerSpec::Simple(_) => None,
+            TriggerSpec::Map { branches, .. } => branches.clone(),
+        }
+    }
+}
+
+/// Wildcard match where `*` matches any run (incl. `/`), `?` one char.
+/// `**` is normalized to `*` (path patterns in the old spec).
+pub fn glob_match(pattern: &str, value: &str) -> bool {
+    fn inner(p: &[u8], v: &[u8]) -> bool {
+        if p.is_empty() {
+            return v.is_empty();
+        }
+        match p[0] {
+            b'*' => {
+                for skip in 0..=v.len() {
+                    if inner(&p[1..], &v[skip..]) {
+                        return true;
+                    }
+                }
+                false
+            }
+            b'?' => !v.is_empty() && inner(&p[1..], &v[1..]),
+            c => !v.is_empty() && v[0] == c && inner(&p[1..], &v[1..]),
+        }
+    }
+    let pat = pattern.replace("**", "*");
+    inner(pat.as_bytes(), value.as_bytes())
+}
+
+/// Old-style pattern set: space-separated patterns, `-` prefix excludes.
+/// Empty pattern set matches only `default_branch`.
+pub fn patternset_matches(patterns: Option<&str>, branch: &str, default_branch: &str) -> bool {
+    let Some(pats) = patterns.filter(|s| !s.trim().is_empty()) else {
+        return branch == default_branch;
+    };
+    let mut matched = false;
+    for pat in pats.split_whitespace() {
+        if let Some(excl) = pat.strip_prefix('-') {
+            if glob_match(excl, branch) {
+                return false;
+            }
+        } else if glob_match(pat, branch) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn cron_field_matches(field: &str, value: i64, min: i64, max: i64) -> Result<bool, String> {
+    for part in field.split(',') {
+        let (range, step) = match part.split_once('/') {
+            Some((r, s)) => (
+                r,
+                s.parse::<i64>()
+                    .map_err(|_| format!("bad cron step: {s}"))?,
+            ),
+            None => (part, 1),
+        };
+        if step <= 0 {
+            return Err("cron step must be positive".into());
+        }
+        let (lo, hi) = if range == "*" {
+            (min, max)
+        } else if let Some((a, b)) = range.split_once('-') {
+            (
+                a.parse::<i64>()
+                    .map_err(|_| format!("bad cron range: {range}"))?,
+                b.parse::<i64>()
+                    .map_err(|_| format!("bad cron range: {range}"))?,
+            )
+        } else {
+            let v: i64 = range
+                .parse()
+                .map_err(|_| format!("bad cron value: {range}"))?;
+            (v, v)
+        };
+        let mut cur = lo;
+        while cur <= hi {
+            if cur == value {
+                return Ok(true);
+            }
+            cur += step;
+        }
+    }
+    Ok(false)
+}
+
+/// Cron match for 5-field expressions (or 6-field Quartz with leading seconds, ignored).
+pub fn cron_matches(expr: &str, dt: chrono::NaiveDateTime) -> Result<bool, String> {
+    use chrono::{Datelike, Timelike};
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    let f = if fields.len() == 6 {
+        &fields[1..]
+    } else {
+        &fields[..]
+    };
+    if f.len() != 5 {
+        return Err(format!("cron expression must have 5 fields: {expr}"));
+    }
+    let dow = dt.weekday().num_days_from_sunday() as i64;
+    Ok(cron_field_matches(f[0], dt.minute() as i64, 0, 59)?
+        && cron_field_matches(f[1], dt.hour() as i64, 0, 23)?
+        && cron_field_matches(f[2], dt.day() as i64, 1, 31)?
+        && cron_field_matches(f[3], dt.month() as i64, 1, 12)?
+        && cron_field_matches(f[4], dow, 0, 6)?)
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -29,24 +190,93 @@ pub struct Job {
     /// Trigger specs, e.g. ["push:main"], ["push:*"], ["branch:main"].
     /// Empty = manual runs only.
     #[serde(default)]
-    pub triggers: Vec<String>,
+    pub triggers: Vec<TriggerSpec>,
+    /// Matrix axes: param name -> candidate values. One build runs per
+    /// combination; values substitute `@param:name@` and env `WELD_PARAM_<NAME>`.
+    #[serde(default)]
+    pub matrix: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// Expand the job matrix into parameter combinations (cartesian product).
+/// A job without a matrix expands to a single empty combination.
+pub fn expand_matrix(job: &Job) -> Vec<std::collections::BTreeMap<String, String>> {
+    let mut combos = vec![std::collections::BTreeMap::new()];
+    for (key, values) in &job.matrix {
+        let mut next = Vec::new();
+        for combo in &combos {
+            for v in values {
+                let mut c = combo.clone();
+                c.insert(key.clone(), v.clone());
+                next.push(c);
+            }
+        }
+        combos = next;
+        if combos.is_empty() {
+            break;
+        }
+    }
+    combos
+}
+
+pub fn substitute_params(
+    text: &str,
+    params: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let mut out = text.to_string();
+    for (k, v) in params {
+        out = out.replace(&format!("@param:{k}@"), v);
+    }
+    out
 }
 
 /// Does this job trigger on a push to `branch`?
 pub fn triggered_on(job: &Job, branch: &str) -> bool {
-    job.triggers.iter().any(|t| {
-        let t = t.trim();
-        if t == "push" || t == "branch" {
-            return true;
+    job.triggers.iter().any(|t| match t {
+        TriggerSpec::Simple(s) => {
+            let s = s.trim();
+            if s == "push" || s == "branch" {
+                return true;
+            }
+            if let Some(pat) = s
+                .strip_prefix("push:")
+                .or_else(|| s.strip_prefix("branch:"))
+            {
+                return glob_match(pat, branch);
+            }
+            false
         }
-        if let Some(pat) = t
-            .strip_prefix("push:")
-            .or_else(|| t.strip_prefix("branch:"))
-        {
-            return pat == "*" || pat == branch;
+        TriggerSpec::Map { typ, branches, .. } => {
+            typ == "BranchUpdateTrigger" && patternset_matches(branches.as_deref(), branch, branch)
         }
-        false
     })
+}
+
+/// Does this job trigger on a pull-request lifecycle event
+/// ("opened", "updated", "merged", "discarded")?
+pub fn triggered_on_pull_request(job: &Job, event: &str) -> bool {
+    job.triggers.iter().any(|t| match t {
+        TriggerSpec::Simple(s) => {
+            let s = s.trim();
+            s == "pull-request"
+                || s == format!("pull-request:{event}")
+                || (event == "opened" && s == "pull-request:created")
+        }
+        TriggerSpec::Map { typ, .. } => matches!(
+            (typ.as_str(), event),
+            ("PullRequestTrigger", "opened")
+                | ("PullRequestUpdateTrigger", "updated")
+                | ("PullRequestMergeTrigger", "merged")
+                | ("PullRequestDiscardTrigger", "discarded")
+        ),
+    })
+}
+
+/// Cron expressions declared on this job (simple and map forms).
+pub fn cron_triggers(job: &Job) -> Vec<String> {
+    job.triggers
+        .iter()
+        .filter_map(|t| t.cron_expression())
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -66,6 +296,69 @@ pub struct Step {
     pub optional: bool,
     #[serde(default)]
     pub image: Option<String>,
+    #[serde(default, rename = "templateName")]
+    pub template_name: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default, rename = "checksumFiles")]
+    pub checksum_files: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<CacheEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CacheEntry {
+    pub path: String,
+}
+
+/// Resolve UseTemplateStep steps against named templates (recursive, depth-capped).
+pub fn expand_steps(
+    steps: &[Step],
+    templates: &std::collections::HashMap<String, Vec<Step>>,
+) -> Vec<Step> {
+    fn expand(
+        steps: &[Step],
+        templates: &std::collections::HashMap<String, Vec<Step>>,
+        depth: usize,
+    ) -> Vec<Step> {
+        let mut out = Vec::new();
+        for step in steps {
+            if step.step_type == "UseTemplateStep" {
+                if depth >= 5 {
+                    continue;
+                }
+                if let Some(name) = &step.template_name {
+                    if let Some(tsteps) = templates.get(name) {
+                        out.extend(expand(tsteps, templates, depth + 1));
+                        continue;
+                    }
+                }
+                // Unknown template: keep a placeholder step that logs a skip.
+                out.push(step.clone());
+            } else {
+                out.push(step.clone());
+            }
+        }
+        out
+    }
+    expand(steps, templates, 0)
+}
+
+/// Template name -> steps map for a spec (local templates only).
+pub fn template_map(spec: &BuildSpec) -> std::collections::HashMap<String, Vec<Step>> {
+    spec.step_templates
+        .iter()
+        .map(|t| (t.name.clone(), t.steps.clone()))
+        .collect()
+}
+
+fn fnv1a_hex(data: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in data {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -167,22 +460,176 @@ fn sh(
     Ok((out.status.success(), text))
 }
 
+fn cache_checksum(workdir: &Path, patterns: &str) -> String {
+    let mut data: Vec<u8> = Vec::new();
+    for pat in patterns.split_whitespace() {
+        data.extend_from_slice(pat.as_bytes());
+        if pat.contains('*') || pat.contains('?') {
+            if let Ok(out) = Command::new("sh")
+                .arg("-c")
+                .arg(format!("cat -- {pat} 2>/dev/null"))
+                .current_dir(workdir)
+                .output()
+            {
+                data.extend_from_slice(&out.stdout);
+            }
+        } else if let Ok(bytes) = std::fs::read(workdir.join(pat)) {
+            data.extend_from_slice(&bytes);
+        }
+    }
+    fnv1a_hex(&data)
+}
+
+fn sanitize_dns(s: &str) -> String {
+    let mut out: String = s
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while out.starts_with('-') {
+        out.remove(0);
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str("job");
+    }
+    out.truncate(52);
+    out
+}
+
+/// Render a Kubernetes Job manifest that clones `clone_url` in-pod and runs the job commands.
+pub fn kubernetes_job_yaml(
+    job_name: &str,
+    build_number: i64,
+    image: &str,
+    clone_url: &str,
+    commands: &str,
+) -> (String, String) {
+    let name = format!("weld-{}-{}", build_number, sanitize_dns(job_name));
+    let script =
+        format!("set -e\nrm -rf /work\ngit clone -q {clone_url} /work\ncd /work\n{commands}");
+    let yaml = format!(
+        "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: {name}\nspec:\n  backoffLimit: 0\n  activeDeadlineSeconds: 3600\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n      - name: ci\n        image: {image}\n        command: [\"sh\", \"-c\"]\n        args: [{:?}]\n",
+        script
+    );
+    (name, yaml)
+}
+
+fn run_kubernetes_job(
+    job: &Job,
+    steps: &[Step],
+    clone_url: &str,
+    build_number: i64,
+    params: &std::collections::BTreeMap<String, String>,
+) -> (bool, String) {
+    let mut script = String::new();
+    let mut image: Option<String> = job.image.clone();
+    for step in steps {
+        if step.step_type == "CommandStep" || step.step_type.is_empty() {
+            if image.is_none() {
+                image = step.image.clone();
+            }
+            let cmds = match (&step.interpreter, &step.command) {
+                (Some(i), _) => i.commands.clone(),
+                (None, Some(c)) => c.clone(),
+                _ => String::new(),
+            };
+            script.push_str(&substitute_params(&cmds, params));
+            script.push('\n');
+        }
+    }
+    let image = image.unwrap_or_else(|| "alpine/git:latest".to_string());
+    let (name, yaml) = kubernetes_job_yaml(&job.name, build_number, &image, clone_url, &script);
+    let kubectl = |args: &[&str], stdin_data: Option<&str>| -> Result<(bool, String), String> {
+        use std::io::Write as _;
+        let mut child = Command::new("kubectl")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("kubectl: {e}"))?;
+        if let Some(data) = stdin_data {
+            if let Some(mut si) = child.stdin.take() {
+                let _ = si.write_all(data.as_bytes());
+            }
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        Ok((out.status.success(), text))
+    };
+    let mut log = format!("kubernetes job {name} (image {image})\n");
+    match kubectl(&["apply", "-f", "-"], Some(&yaml)) {
+        Ok((true, out)) => log.push_str(&out),
+        Ok((_, out)) => return (false, format!("{log}kubectl apply failed: {out}")),
+        Err(e) => return (false, format!("{log}{e}")),
+    }
+    let wait = kubectl(
+        &[
+            "wait",
+            "--for=condition=complete",
+            &format!("job/{name}"),
+            "--timeout=900s",
+        ],
+        None,
+    );
+    let logs = kubectl(&["logs", &format!("job/{name}")], None);
+    if let Ok((_, out)) = logs {
+        log.push_str(&out);
+    }
+    let _ = kubectl(&["delete", "job", &name, "--ignore-not-found"], None);
+    match wait {
+        Ok((true, _)) => (true, log),
+        Ok((_, out)) => (false, format!("{log}job did not complete: {out}")),
+        Err(e) => (false, format!("{log}{e}")),
+    }
+}
+
 /// Run one job in `workdir` (already checked out). Returns (success, log).
 /// `artifacts_dir` receives PublishArtifactStep outputs.
+#[allow(clippy::too_many_arguments)]
 pub fn run_job_in_dir(
     job: &Job,
     workdir: &Path,
     artifacts_dir: &Path,
     executor: Executor,
     build_number: i64,
+    params: &std::collections::BTreeMap<String, String>,
+    templates: &std::collections::HashMap<String, Vec<Step>>,
+    cache_dir: &Path,
+    clone_url: &str,
 ) -> (bool, String) {
+    let steps = expand_steps(&job.steps, templates);
+    if executor == Executor::Kubernetes {
+        return run_kubernetes_job(job, &steps, clone_url, build_number, params);
+    }
     let mut log = String::new();
     let mut ok = true;
-    let envs: Vec<(&str, String)> = vec![
-        ("WELD_BUILD_NUMBER", build_number.to_string()),
-        ("WELD_JOB_NAME", job.name.clone()),
+    let mut owned_envs: Vec<(String, String)> = vec![
+        ("WELD_BUILD_NUMBER".to_string(), build_number.to_string()),
+        ("WELD_JOB_NAME".to_string(), job.name.clone()),
     ];
-    for step in &job.steps {
+    for (k, v) in params {
+        owned_envs.push((
+            format!("WELD_PARAM_{}", k.to_ascii_uppercase().replace('-', "_")),
+            v.clone(),
+        ));
+    }
+    let envs: Vec<(&str, String)> = owned_envs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let mut pending_cache: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for step in &steps {
         let name = step.name.clone().unwrap_or_else(|| step.step_type.clone());
         let stype = if step.step_type.is_empty() {
             "CommandStep"
@@ -196,9 +643,9 @@ pub fn run_job_in_dir(
                 let (shell, commands) = match (&step.interpreter, &step.command) {
                     (Some(i), _) => (
                         i.shell.clone().unwrap_or_else(|| "bash".into()),
-                        i.commands.clone(),
+                        substitute_params(&i.commands, params),
                     ),
-                    (None, Some(c)) => ("bash".to_string(), c.clone()),
+                    (None, Some(c)) => ("bash".to_string(), substitute_params(c, params)),
                     _ => (String::new(), String::new()),
                 };
                 if commands.trim().is_empty() {
@@ -265,6 +712,45 @@ pub fn run_job_in_dir(
                     }
                 }
             }
+            "SetupCacheStep" => {
+                let key = step.key.clone().unwrap_or_else(|| job.name.clone());
+                let checksum =
+                    cache_checksum(workdir, step.checksum_files.as_deref().unwrap_or(""));
+                let safe_key: String = key
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let cache_file = cache_dir.join(format!("{safe_key}-{checksum}.tar.gz"));
+                if cache_file.exists() {
+                    let (success, out) = sh(
+                        "tar",
+                        &[
+                            "-xzf",
+                            &cache_file.to_string_lossy(),
+                            "-C",
+                            &workdir.to_string_lossy(),
+                        ],
+                        workdir,
+                        &envs,
+                    )
+                    .unwrap_or((false, String::new()));
+                    log.push_str(&format!(
+                        "  cache hit ({key}@{checksum}) success={success}\n{out}"
+                    ));
+                } else {
+                    log.push_str(&format!(
+                        "  cache miss ({key}@{checksum}); will upload after job\n"
+                    ));
+                    let paths: Vec<String> = step.entries.iter().map(|e| e.path.clone()).collect();
+                    pending_cache.push((cache_file, paths));
+                }
+            }
             "PublishArtifactStep" => {
                 let patterns = step.artifacts.clone().unwrap_or_default();
                 if let Err(e) = std::fs::create_dir_all(artifacts_dir) {
@@ -294,6 +780,29 @@ pub fn run_job_in_dir(
             }
         }
     }
+    if ok {
+        for (cache_file, paths) in &pending_cache {
+            if paths.is_empty() {
+                continue;
+            }
+            let _ = std::fs::create_dir_all(cache_dir);
+            let joined = paths.join(" ");
+            let (success, out) = sh(
+                "sh",
+                &[
+                    "-c",
+                    &format!("tar -czf {} {}", cache_file.to_string_lossy(), joined),
+                ],
+                workdir,
+                &envs,
+            )
+            .unwrap_or((false, String::new()));
+            log.push_str(&format!(
+                "  cache upload {} success={success} {out}\n",
+                cache_file.display()
+            ));
+        }
+    }
     (ok, log)
 }
 
@@ -307,6 +816,9 @@ fn which(prog: &str) -> bool {
 
 /// Clone `bare` at `branch` into a temp dir, run the job there, clean up.
 /// Returns (success, log). Artifacts land in `artifacts_dir`.
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_job_on_bare(
     bare: &Path,
     branch: &str,
@@ -314,12 +826,21 @@ pub fn run_job_on_bare(
     artifacts_dir: &Path,
     executor: Executor,
     build_number: i64,
+    params: &std::collections::BTreeMap<String, String>,
+    templates: &std::collections::HashMap<String, Vec<Step>>,
+    cache_dir: &Path,
+    clone_url: &str,
 ) -> (bool, String) {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp: PathBuf = std::env::temp_dir().join(format!("weld-ci-{}-{nonce}", std::process::id()));
+    let tmp: PathBuf = std::env::temp_dir().join(format!(
+        "weld-ci-{}-{}-{}",
+        std::process::id(),
+        nonce,
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let work = tmp.join("work");
     let result = {
         let out = Command::new("git")
@@ -328,9 +849,17 @@ pub fn run_job_on_bare(
             .arg(&work)
             .output();
         match out {
-            Ok(o) if o.status.success() => {
-                run_job_in_dir(job, &work, artifacts_dir, executor, build_number)
-            }
+            Ok(o) if o.status.success() => run_job_in_dir(
+                job,
+                &work,
+                artifacts_dir,
+                executor,
+                build_number,
+                params,
+                templates,
+                cache_dir,
+                clone_url,
+            ),
             Ok(o) => (
                 false,
                 format!("checkout failed: {}", String::from_utf8_lossy(&o.stderr)),
@@ -390,7 +919,17 @@ jobs:
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&arts).unwrap();
         std::fs::write(work.join("out.txt"), "hello\n").unwrap();
-        let (ok, log) = run_job_in_dir(job, &work, &arts, Executor::ServerShell, 7);
+        let (ok, log) = run_job_in_dir(
+            job,
+            &work,
+            &arts,
+            Executor::ServerShell,
+            7,
+            &std::collections::BTreeMap::new(),
+            &std::collections::HashMap::new(),
+            &dir.join("cache"),
+            "",
+        );
         assert!(ok, "log: {log}");
         assert!(log.contains("building-7"), "log: {log}");
         assert!(arts.join("out.txt").exists());
@@ -406,6 +945,48 @@ jobs:
         assert!(!triggered_on(job, "dev"));
         let spec2 = parse_buildspec("jobs:\n- name: ci\n  steps: []\n").unwrap();
         assert!(!triggered_on(&spec2.jobs[0], "main"));
+    }
+
+    #[test]
+    fn matrix_templates_cron_glob() {
+        let spec = parse_buildspec(
+            "jobs:\n- name: ci\n  matrix:\n    os: [linux, mac]\n    ver: [\"1\", \"2\"]\n  triggers:\n  - type: ScheduleTrigger\n    cronExpression: \"0 3 * * 1-5\"\n  steps:\n  - type: UseTemplateStep\n    templateName: setup\nstepTemplates:\n- name: setup\n  steps:\n  - type: CommandStep\n    name: prep\n    command: \"echo @param:os@\"\n",
+        )
+        .unwrap();
+        let job = &spec.jobs[0];
+        assert_eq!(expand_matrix(job).len(), 4);
+        let templates = template_map(&spec);
+        let expanded = expand_steps(&job.steps, &templates);
+        assert_eq!(expanded.len(), 1);
+        assert_eq!(expanded[0].name.as_deref(), Some("prep"));
+        let params: std::collections::BTreeMap<String, String> =
+            [("os".to_string(), "linux".to_string())]
+                .into_iter()
+                .collect();
+        assert_eq!(substitute_params("echo @param:os@", &params), "echo linux");
+        assert!(glob_match("release/*", "release/1.0"));
+        assert!(glob_match("**", "any/thing"));
+        assert!(!glob_match("main", "dev"));
+        assert!(patternset_matches(Some("main -dev"), "main", "main"));
+        assert!(!patternset_matches(Some("main -main"), "main", "main"));
+        assert!(patternset_matches(None, "main", "main"));
+        use chrono::NaiveDateTime;
+        let dt: NaiveDateTime = "2026-12-21T03:00:00".parse().unwrap(); // Monday
+        assert!(cron_matches("0 3 * * 1-5", dt).unwrap());
+        let dt2: NaiveDateTime = "2026-12-21T04:00:00".parse().unwrap();
+        assert!(!cron_matches("0 3 * * 1-5", dt2).unwrap());
+        assert_eq!(cron_triggers(job), vec!["0 3 * * 1-5".to_string()]);
+        let (name, yaml) = kubernetes_job_yaml(
+            "My Job!",
+            7,
+            "alpine/git:latest",
+            "http://h/x.git",
+            "make test",
+        );
+        assert_eq!(name, "weld-7-my-job");
+        assert!(yaml.contains("kind: Job"));
+        assert!(yaml.contains("alpine/git:latest"));
+        assert!(yaml.contains("git clone -q http://h/x.git"));
     }
 
     #[test]
