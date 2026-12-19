@@ -22,3 +22,4 @@ weld-git = { path = "../weld-git" }
 weld-web = { path = "../weld-web" }
 weld-query = { path = "../weld-query" }
 weld-ci = { path = "../weld-ci" }
+weld-search = { path = "../weld-search" }

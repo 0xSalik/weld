@@ -71,9 +71,11 @@ pub fn page(title: &str, user: Option<&str>, body: &str) -> String {
 <a class='nav' href='/~code-search/text'>Code Search</a></nav>\
 <div class='sidebar-foot'>Weld 0.1.0 (P1)</div></aside>\
 <header class='topbar'><span class='crumb'><a href='/~projects'>Projects</a></span><span class='right'>{account} \
+<a href='/~command-palette' title='Command palette (Ctrl/Cmd-K)'><kbd>⌘</kbd><kbd>K</kbd></a> \
 <button class='ghost' id='theme' title='Toggle color mode'>☀/☾</button></span></header>\
 <main class='main'>{body}</main>\
-<script>document.getElementById('theme').onclick=function(){{var d=document.body.classList.toggle('dark-mode');document.documentElement.classList.toggle('dark-mode',d);document.cookie='colorMode='+(d?'dark':'light')+';path=/;max-age=31536000';}};</script>\
+<script>document.getElementById('theme').onclick=function(){{var d=document.body.classList.toggle('dark-mode');document.documentElement.classList.toggle('dark-mode',d);document.cookie='colorMode='+(d?'dark':'light')+';path=/;max-age=31536000';}};\
+document.addEventListener('keydown',function(e){{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){{e.preventDefault();location.href='/~command-palette';}}}});</script>\
 </body></html>",
         esc(title),
         account = account,

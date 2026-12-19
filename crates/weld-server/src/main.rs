@@ -1986,6 +1986,316 @@ async fn agent_submit_log(
     axum::Json(serde_json::json!({"ok": true})).into_response()
 }
 
+#[derive(Deserialize)]
+struct SearchParam {
+    project: Option<String>,
+    q: Option<String>,
+}
+
+fn project_options(s: &AppState, selected: Option<&str>) -> String {
+    let projects = {
+        let db = s.db.lock().unwrap();
+        db.list_projects().unwrap_or_default()
+    };
+    projects
+        .iter()
+        .map(|p| {
+            format!(
+                "<option value='{}'{}>{}</option>",
+                weld_web::esc(&p.path),
+                if selected == Some(p.path.as_str()) {
+                    " selected"
+                } else {
+                    ""
+                },
+                weld_web::esc(&p.path)
+            )
+        })
+        .collect()
+}
+
+async fn code_search_text(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<SearchParam>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let mut results = String::new();
+    if let (Some(proj), Some(q)) = (&qp.project, &qp.q) {
+        if let Ok(p) = lookup_project(&s, proj) {
+            let bare = weld_git::bare_path(&s.data_dir, p.id);
+            match weld_search::search_text(&bare, "HEAD", q, false, false, false) {
+                Ok(hits) => {
+                    for h in &hits {
+                        results.push_str(&format!(
+                            "<li><a href='/projects/{}/~files/{}'>{}:{}</a> <code>{}</code></li>",
+                            weld_web::esc(&p.path),
+                            weld_web::esc(&h.path),
+                            weld_web::esc(&h.path),
+                            h.line,
+                            weld_web::esc(&h.text)
+                        ));
+                    }
+                    if hits.is_empty() {
+                        results = "<li class='muted'>No matches.</li>".into();
+                    }
+                }
+                Err(e) => results = format!("<li>{}</li>", weld_web::esc(&e)),
+            }
+        }
+    }
+    let body = format!(
+        "<div class='card'><h1>Code Search — Text</h1>\
+<form method='get' action='/~code-search/text'><select name='project'>{}</select> \
+<input name='q' value='{}' placeholder='regex or text'> <button>Search</button></form><ul>{results}</ul>\
+<p><a href='/~code-search/files'>Files</a> · <a href='/~code-search/symbols'>Symbols</a></p></div>",
+        project_options(&s, qp.project.as_deref()),
+        weld_web::esc(qp.q.as_deref().unwrap_or(""))
+    );
+    Html(weld_web::page(
+        "Code search",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn code_search_files(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<SearchParam>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let mut results = String::new();
+    if let (Some(proj), Some(q)) = (&qp.project, &qp.q) {
+        if let Ok(p) = lookup_project(&s, proj) {
+            let bare = weld_git::bare_path(&s.data_dir, p.id);
+            if let Ok(files) = weld_search::search_files(&bare, "HEAD", q) {
+                for f in &files {
+                    results.push_str(&format!(
+                        "<li><a href='/projects/{}/~files/{}'>{}</a></li>",
+                        weld_web::esc(&p.path),
+                        weld_web::esc(f),
+                        weld_web::esc(f)
+                    ));
+                }
+                if files.is_empty() {
+                    results = "<li class='muted'>No matches.</li>".into();
+                }
+            }
+        }
+    }
+    let body = format!(
+        "<div class='card'><h1>Code Search — Files</h1>\
+<form method='get' action='/~code-search/files'><select name='project'>{}</select> \
+<input name='q' value='{}' placeholder='file name'> <button>Search</button></form><ul>{results}</ul></div>",
+        project_options(&s, qp.project.as_deref()),
+        weld_web::esc(qp.q.as_deref().unwrap_or(""))
+    );
+    Html(weld_web::page(
+        "Code search",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn code_search_symbols(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<SearchParam>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let mut results = String::new();
+    if let (Some(proj), Some(q)) = (&qp.project, &qp.q) {
+        if let Ok(p) = lookup_project(&s, proj) {
+            let bare = weld_git::bare_path(&s.data_dir, p.id);
+            match weld_search::search_symbols(&bare, "HEAD", q) {
+                Ok(hits) => {
+                    for h in &hits {
+                        results.push_str(&format!(
+                            "<li><a href='/projects/{}/~files/{}'>{}:{}</a> <code>{}</code></li>",
+                            weld_web::esc(&p.path),
+                            weld_web::esc(&h.path),
+                            weld_web::esc(&h.path),
+                            h.line,
+                            weld_web::esc(&h.text)
+                        ));
+                    }
+                    if hits.is_empty() {
+                        results = "<li class='muted'>No matches.</li>".into();
+                    }
+                }
+                Err(e) => results = format!("<li>{}</li>", weld_web::esc(&e)),
+            }
+        }
+    }
+    let body = format!(
+        "<div class='card'><h1>Code Search — Symbols</h1>\
+<form method='get' action='/~code-search/symbols'><select name='project'>{}</select> \
+<input name='q' value='{}' placeholder='symbol name'> <button>Search</button></form><ul>{results}</ul></div>",
+        project_options(&s, qp.project.as_deref()),
+        weld_web::esc(qp.q.as_deref().unwrap_or(""))
+    );
+    Html(weld_web::page(
+        "Code search",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn project_stats(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let commits = weld_git::rev_count(&bare, "HEAD").unwrap_or(0);
+    let files = weld_git::list_files(&bare, "HEAD").unwrap_or_default();
+    let branches = weld_git::branches(&bare).unwrap_or_default();
+    let tags = weld_git::tags(&bare).unwrap_or_default();
+    let sloc = weld_search::sloc_by_extension(&bare, "HEAD").unwrap_or_default();
+    let total: usize = sloc.values().sum();
+    let palette = [
+        "#4aa8d8", "#222222", "#c0302c", "#243b9b", "#8fd15c", "#e08b2c", "#3e72a8", "#555555",
+    ];
+    let mut bar = String::new();
+    let mut legend = String::new();
+    for (i, (ext, lines)) in sloc.iter().enumerate() {
+        let pct = if total > 0 {
+            (*lines as f64) * 100.0 / total as f64
+        } else {
+            0.0
+        };
+        let color = palette[i % palette.len()];
+        bar.push_str(&format!("<span style='display:inline-block;height:10px;width:{pct:.1}%;background:{color}'></span>"));
+        legend.push_str(&format!(
+            "<li><span style='color:{color}'>●</span> {} {:.1}% ({} lines)</li>",
+            weld_web::esc(ext),
+            pct,
+            lines
+        ));
+    }
+    let (issues, pulls, builds) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.list_issues(Some(p.id)).map(|v| v.len()).unwrap_or(0),
+            db.list_pulls(Some(p.id)).map(|v| v.len()).unwrap_or(0),
+            db.list_builds(Some(p.id), None)
+                .map(|v| v.len())
+                .unwrap_or(0),
+        )
+    };
+    let body = format!(
+        "<div class='card'><h1>Statistics — {}</h1>\
+<p>{} files · {} commits · {} branches · {} tags · {} issues · {} pulls · {} builds</p>\
+<h2>{} lines by language</h2><div>{bar}</div><ul>{legend}</ul></div>",
+        weld_web::esc(&p.path),
+        files.len(),
+        commits,
+        branches.len(),
+        tags.len(),
+        issues,
+        pulls,
+        builds,
+        total
+    );
+    Html(weld_web::page(
+        "Statistics",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn command_palette(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<SearchParam>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let q = qp.q.clone().unwrap_or_default();
+    let low = q.to_ascii_lowercase();
+    let mut out = String::new();
+    if !low.is_empty() {
+        let (projects, issues, pulls) = {
+            let db = s.db.lock().unwrap();
+            (
+                db.list_projects().unwrap_or_default(),
+                db.list_issues(None).unwrap_or_default(),
+                db.list_pulls(None).unwrap_or_default(),
+            )
+        };
+        out.push_str("<h2>Projects</h2><ul>");
+        for p in projects
+            .iter()
+            .filter(|p| p.path.to_ascii_lowercase().contains(&low))
+        {
+            out.push_str(&format!(
+                "<li><a href='/projects/{}'>{}</a></li>",
+                weld_web::esc(&p.path),
+                weld_web::esc(&p.path)
+            ));
+        }
+        out.push_str("</ul><h2>Issues</h2><ul>");
+        for i in issues
+            .iter()
+            .filter(|i| i.title.to_ascii_lowercase().contains(&low))
+        {
+            out.push_str(&format!(
+                "<li>#{} {}</li>",
+                i.number,
+                weld_web::esc(&i.title)
+            ));
+        }
+        out.push_str("</ul><h2>Pull requests</h2><ul>");
+        for pr in pulls
+            .iter()
+            .filter(|pr| pr.title.to_ascii_lowercase().contains(&low))
+        {
+            out.push_str(&format!(
+                "<li>#{} {}</li>",
+                pr.number,
+                weld_web::esc(&pr.title)
+            ));
+        }
+        out.push_str("</ul><h2>Files</h2><ul>");
+        for p in &projects {
+            let bare = weld_git::bare_path(&s.data_dir, p.id);
+            if let Ok(files) = weld_search::search_files(&bare, "HEAD", &q) {
+                for f in files.iter().take(10) {
+                    out.push_str(&format!(
+                        "<li><a href='/projects/{}/~files/{}'>{}/{}</a></li>",
+                        weld_web::esc(&p.path),
+                        weld_web::esc(f),
+                        weld_web::esc(&p.path),
+                        weld_web::esc(f)
+                    ));
+                }
+            }
+        }
+        out.push_str("</ul>");
+    }
+    let body = format!(
+        "<div class='card'><h1>Command Palette</h1>\
+<form method='get' action='/~command-palette'><input name='q' value='{}' placeholder='Search projects, issues, pulls, files…' autofocus></form>\
+<p>Commands: <a href='/projects/new'>New project</a> · <a href='/~issues'>Issues</a> · <a href='/~pulls'>Pull requests</a> · <a href='/~builds'>Builds</a> · <a href='/~code-search/text'>Code search</a></p>{out}</div>",
+        weld_web::esc(&q)
+    );
+    Html(weld_web::page(
+        "Command palette",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -2446,6 +2756,11 @@ fn router(state: AppState) -> Router {
         .route("/agent/claim", post(agent_claim))
         .route("/agent/builds/{id}/archive", get(agent_archive))
         .route("/agent/builds/{id}/log", post(agent_submit_log))
+        .route("/~code-search/text", get(code_search_text))
+        .route("/~code-search/files", get(code_search_files))
+        .route("/~code-search/symbols", get(code_search_symbols))
+        .route("/projects/{name}/~stats", get(project_stats))
+        .route("/~command-palette", get(command_palette))
         .fallback(git_fallback)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

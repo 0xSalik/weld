@@ -338,6 +338,61 @@ pub fn merge_pull(
     result
 }
 
+/// All file paths at `rev` (recursive).
+pub fn list_files(repo: &Path, rev: &str) -> Result<Vec<String>, String> {
+    let raw = run(repo, &["ls-tree", "-r", "--name-only", rev])?;
+    Ok(raw
+        .lines()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+/// `git grep` lines at `rev`. `pattern` is an extended regex unless `fixed`.
+/// Returns raw lines formatted `<rev>:<path>:<line>:<content>` (git default with rev).
+pub fn grep_lines(
+    repo: &Path,
+    rev: &str,
+    pattern: &str,
+    fixed: bool,
+    case_insensitive: bool,
+    whole_word: bool,
+) -> Result<Vec<String>, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).arg("grep").arg("-n");
+    if case_insensitive {
+        cmd.arg("-i");
+    }
+    if whole_word {
+        cmd.arg("-w");
+    }
+    if fixed {
+        cmd.arg("-F");
+    } else {
+        cmd.arg("-E");
+    }
+    cmd.arg("-e").arg(pattern).arg(rev);
+    let out = cmd.output().map_err(|e| format!("git grep: {e}"))?;
+    // git grep exits 1 when no matches: that is an empty result, not an error.
+    if out.status.success() || out.status.code() == Some(1) {
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|s| s.to_string())
+            .collect())
+    } else {
+        Err(format!(
+            "git grep: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Commit count at `rev`.
+pub fn rev_count(repo: &Path, rev: &str) -> Result<i64, String> {
+    let raw = run(repo, &["rev-list", "--count", rev])?;
+    raw.trim().parse::<i64>().map_err(|e| e.to_string())
+}
+
 /// File contents at `rev:path`.
 pub fn show_file(repo: &Path, rev: &str, path: &str) -> Result<String, String> {
     run(repo, &["show", &format!("{rev}:{path}")])
