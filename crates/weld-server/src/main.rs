@@ -363,9 +363,26 @@ async fn project_overview(
     let bare = weld_git::bare_path(&s.data_dir, p.id);
     let entries = weld_git::ls_tree(&bare, "HEAD", "").unwrap_or_default();
     let log = weld_git::log_oneline(&bare, "HEAD", 5).unwrap_or_default();
+    let fork_block = match &user {
+        Some(u) => {
+            let watching =
+                s.db.lock()
+                    .unwrap()
+                    .is_watching("project", p.id, u.id)
+                    .unwrap_or(false);
+            format!(
+                "<form method='post' action='/projects/{}/~fork' style='display:inline'><input name='name' placeholder='fork name' required> <input name='description' placeholder='description'> <button class='ghost'>Fork</button></form> \
+<form method='post' action='/projects/{}/~watch' style='display:inline'><button class='ghost'>{}</button></form>",
+                weld_web::esc(&p.path),
+                weld_web::esc(&p.path),
+                if watching { "Unwatch project" } else { "Watch project" }
+            )
+        }
+        None => String::new(),
+    };
     let body = format!(
         "<div class='card'><h1>{}</h1><p class='muted'>id: {}</p><p>{}</p>\
-<p><a href='/projects/{}/~files'>Files</a> · <a href='/projects/{}/~commits'>Commits</a></p>\
+<p><a href='/projects/{}/~files'>Files</a> · <a href='/projects/{}/~commits'>Commits</a></p><p>{fork_block}</p>\
 <h2>Files ({})</h2><ul>{}</ul><h2>Recent commits</h2><pre>{}</pre></div>",
         weld_web::esc(&p.path),
         p.id,
@@ -653,6 +670,26 @@ async fn pull_create(
         Ok(pr) => {
             let src = pr.source_branch.clone();
             let _ = enqueue_triggered(&s, &p, &src, "", TriggerKind::PullOpened);
+            let link = format!("/projects/{}/~pulls/{}", p.path, pr.number);
+            let watchers =
+                s.db.lock()
+                    .unwrap()
+                    .watchers("project", p.id)
+                    .unwrap_or_default();
+            notify_many(
+                &s,
+                &watchers,
+                Some(user.id),
+                "pull.opened",
+                &format!("New pull request #{}: {}", pr.number, pr.title),
+                &link,
+            );
+            fire_webhooks(
+                s.clone(),
+                p.id,
+                "pull.opened",
+                serde_json::json!({"project": p.path, "number": pr.number, "title": pr.title}),
+            );
             Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
         }
         Err(e) => err_page(&s, &headers, &e).into_response(),
@@ -692,10 +729,30 @@ async fn pull_detail(
         .iter()
         .map(|c| format!("<li>{}</li>", weld_web::esc(c)))
         .collect();
+    let watching_pull = user
+        .as_ref()
+        .map(|u| {
+            s.db.lock()
+                .unwrap()
+                .is_watching("pull", pr.id, u.id)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let reactions_block = reactions_block(
+        &s,
+        "pull",
+        pr.id,
+        &format!(
+            "/projects/{}/~pulls/{}/reaction",
+            weld_web::esc(&p.path),
+            pr.number
+        ),
+        watching_pull,
+    );
     let body = format!(
         "<div class='card'><h1>#{} {}</h1><p>{} → {} · <b>{}</b> · strategy {}</p><p>{}</p>\
 <h2>Commits ahead ({})</h2><pre>{}</pre>\
-<h2>Comments</h2><ul>{comments}</ul>\
+{reactions_block}<h2>Comments</h2><ul>{comments}</ul>\
 <form method='post' action='/projects/{}/~pulls/{}/comments'><div class='row'><textarea name='body' rows='3' required></textarea></div><button>Comment</button></form>\
 <h2>Review</h2><form method='post' action='/projects/{}/~pulls/{}/reviews'>\
 <select name='state'><option>approved</option><option>changes_requested</option><option>commented</option></select> \
@@ -750,6 +807,20 @@ async fn pull_comment(
     match pr {
         Ok((p, pr)) => {
             let _ = s.db.lock().unwrap().add_pr_comment(pr.id, user.id, &f.body);
+            let mut recipients =
+                s.db.lock()
+                    .unwrap()
+                    .watchers("pull", pr.id)
+                    .unwrap_or_default();
+            recipients.push(pr.author_id);
+            notify_many(
+                &s,
+                &recipients,
+                Some(user.id),
+                "pull.comment",
+                &format!("Comment on pull request #{}: {}", pr.number, pr.title),
+                &format!("/projects/{}/~pulls/{}", p.path, pr.number),
+            );
             Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
         }
         Err(e) => err_page(&s, &headers, &e).into_response(),
@@ -772,6 +843,23 @@ async fn pull_review(
                 s.db.lock()
                     .unwrap()
                     .add_pr_review(pr.id, user.id, &f.state, &f.body);
+            let mut recipients =
+                s.db.lock()
+                    .unwrap()
+                    .watchers("pull", pr.id)
+                    .unwrap_or_default();
+            recipients.push(pr.author_id);
+            notify_many(
+                &s,
+                &recipients,
+                Some(user.id),
+                "pull.review",
+                &format!(
+                    "Review ({}) on pull request #{}: {}",
+                    f.state, pr.number, pr.title
+                ),
+                &format!("/projects/{}/~pulls/{}", p.path, pr.number),
+            );
             Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
         }
         Err(e) => err_page(&s, &headers, &e).into_response(),
@@ -845,6 +933,26 @@ async fn pull_merge(
                         &pr.source_branch.clone(),
                         "",
                         TriggerKind::PullMerged,
+                    );
+                    let mut recipients =
+                        s.db.lock()
+                            .unwrap()
+                            .watchers("pull", pr.id)
+                            .unwrap_or_default();
+                    recipients.push(pr.author_id);
+                    notify_many(
+                        &s,
+                        &recipients,
+                        Some(user.id),
+                        "pull.merged",
+                        &format!("Pull request #{} merged: {}", pr.number, pr.title),
+                        &format!("/projects/{}/~pulls/{}", p.path, pr.number),
+                    );
+                    fire_webhooks(
+                        s.clone(),
+                        p.id,
+                        "pull.merged",
+                        serde_json::json!({"project": p.path, "number": pr.number, "title": pr.title}),
                     );
                     Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number))
                         .into_response()
@@ -1214,7 +1322,27 @@ async fn issue_create(
     };
     match created {
         Ok(i) => {
-            Redirect::to(&format!("/projects/{}/~issues/{}", p.path, i.number)).into_response()
+            let link = format!("/projects/{}/~issues/{}", p.path, i.number);
+            let watchers =
+                s.db.lock()
+                    .unwrap()
+                    .watchers("project", p.id)
+                    .unwrap_or_default();
+            notify_many(
+                &s,
+                &watchers,
+                Some(user.id),
+                "issue.created",
+                &format!("New issue #{}: {}", i.number, i.title),
+                &link,
+            );
+            fire_webhooks(
+                s.clone(),
+                p.id,
+                "issue.created",
+                serde_json::json!({"project": p.path, "number": i.number, "title": i.title}),
+            );
+            Redirect::to(&link).into_response()
         }
         Err(e) => err_page(&s, &headers, &e).into_response(),
     }
@@ -1267,9 +1395,29 @@ async fn issue_detail(
             )
         })
         .collect();
+    let watching_issue = user
+        .as_ref()
+        .map(|u| {
+            s.db.lock()
+                .unwrap()
+                .is_watching("issue", i.id, u.id)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let reactions_block = reactions_block(
+        &s,
+        "issue",
+        i.id,
+        &format!(
+            "/projects/{}/~issues/{}/reaction",
+            weld_web::esc(&p.path),
+            i.number
+        ),
+        watching_issue,
+    );
     let body = format!(
         "<div class='card'><h1>#{} {}</h1><p><b>{}</b> · labels: {} · logged: {} min</p><p>{}</p>\
-<h2>Comments</h2><ul>{comment_items}</ul>\
+{reactions_block}<h2>Comments</h2><ul>{comment_items}</ul>\
 <form method='post' action='/projects/{}/~issues/{}/comments'><div class='row'><textarea name='body' rows='3' required></textarea></div><button>Comment</button></form>\
 <h2>Update</h2><form method='post' action='/projects/{}/~issues/{}/update'>\
 <label>State</label><select name='state'>{state_opts}</select> \
@@ -1359,6 +1507,23 @@ async fn issue_comment(
                 s.db.lock()
                     .unwrap()
                     .add_issue_comment(i.id, user.id, &f.body);
+            let mut recipients =
+                s.db.lock()
+                    .unwrap()
+                    .watchers("issue", i.id)
+                    .unwrap_or_default();
+            recipients.push(i.author_id);
+            if let Some(a) = i.assignee_id {
+                recipients.push(a);
+            }
+            notify_many(
+                &s,
+                &recipients,
+                Some(user.id),
+                "issue.comment",
+                &format!("Comment on issue #{}: {}", i.number, i.title),
+                &format!("/projects/{}/~issues/{}", p.path, i.number),
+            );
             Redirect::to(&format!("/projects/{}/~issues/{}", p.path, i.number)).into_response()
         }
         Err(e) => err_page(&s, &headers, &e).into_response(),
@@ -1808,6 +1973,29 @@ fn spawn_server_build(state: AppState, build: weld_db::Build) {
             Err(e) => (false, e),
         };
         write_build_log(&state.data_dir, build.project_id, build.id, &log);
+        if !ok {
+            let (watchers, proj_path) = {
+                let db = state.db.lock().unwrap();
+                let projs = db.list_projects().unwrap_or_default();
+                let path = projs
+                    .iter()
+                    .find(|pr| pr.id == build.project_id)
+                    .map(|pr| pr.path.clone())
+                    .unwrap_or_default();
+                (
+                    db.watchers("project", build.project_id).unwrap_or_default(),
+                    path,
+                )
+            };
+            notify_many(
+                &state,
+                &watchers,
+                None,
+                "build.failed",
+                &format!("Build #{} ({}) failed", build.number, build.job_name),
+                &format!("/projects/{}/~builds/{}", proj_path, build.id),
+            );
+        }
         let db = state.db.lock().unwrap();
         let current = db.build_by_id(build.id).ok().flatten();
         if current.map(|b| b.status).as_deref() != Some("cancelled") {
@@ -4142,6 +4330,12 @@ async fn internal_push(
     if has_open_pr {
         triggered += enqueue_triggered(&s, &p, branch, &f.new, TriggerKind::PullUpdated);
     }
+    fire_webhooks(
+        s.clone(),
+        p.id,
+        "push",
+        serde_json::json!({"project": p.path, "branch": branch, "ref": f.ref_name, "new": f.new}),
+    );
     axum::Json(serde_json::json!({"triggered": triggered})).into_response()
 }
 
@@ -6169,6 +6363,402 @@ async fn reset_consume(
     Redirect::to("/login").into_response()
 }
 
+fn notify_many(
+    state: &AppState,
+    recipients: &[i64],
+    exclude: Option<i64>,
+    kind: &str,
+    title: &str,
+    link: &str,
+) {
+    let db = state.db.lock().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for uid in recipients {
+        if Some(*uid) == exclude || !seen.insert(*uid) {
+            continue;
+        }
+        let _ = db.notify(*uid, kind, title, link);
+    }
+}
+
+fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(key_block.iter().map(|b| b ^ 0x36).collect::<Vec<u8>>());
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(key_block.iter().map(|b| b ^ 0x5c).collect::<Vec<u8>>());
+    outer.update(inner_hash);
+    outer
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Fire matching webhooks for a project event (async, failures logged only).
+fn fire_webhooks(state: AppState, project_id: i64, event: &str, payload: serde_json::Value) {
+    let event = event.to_string();
+    tokio::spawn(async move {
+        let hooks = {
+            let db = state.db.lock().unwrap();
+            db.list_webhooks(project_id).unwrap_or_default()
+        };
+        for hook in hooks {
+            let events: Vec<&str> = hook.events.split(',').map(|e| e.trim()).collect();
+            if !events.contains(&"*") && !events.contains(&event.as_str()) {
+                continue;
+            }
+            let url = hook.url.clone();
+            let secret = hook.secret.clone();
+            let ev = event.clone();
+            let body = payload.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                let sig = hmac_sha256_hex(secret.as_bytes(), body.as_bytes());
+                let _ = ureq::post(&url)
+                    .set("Content-Type", "application/json")
+                    .set("X-Weld-Event", &ev)
+                    .set("X-Weld-Signature", &format!("sha256={sig}"))
+                    .send_string(&body);
+            })
+            .await;
+        }
+    });
+}
+
+async fn notifications_page(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let list = {
+        let db = s.db.lock().unwrap();
+        db.list_notifications(user.id, false).unwrap_or_default()
+    };
+    let rows: String = list
+        .iter()
+        .map(|n| {
+            let title = if n.is_read {
+                weld_web::esc(&n.title)
+            } else {
+                format!("<b>{}</b>", weld_web::esc(&n.title))
+            };
+            format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td><a href='{}'>Open</a> <form method='post' action='/~notifications/{}/read' style='display:inline'><button class='ghost'>Mark read</button></form></td></tr>",
+                weld_web::esc(&n.created_at),
+                weld_web::esc(&n.kind),
+                title,
+                weld_web::esc(&n.link),
+                n.id
+            )
+        })
+        .collect();
+    let body = format!(
+        "<div class='card'><h1>Notifications</h1>\
+<form method='post' action='/~notifications/read-all'><button>Mark all read</button></form>\
+<table><thead><tr><th>When</th><th>Kind</th><th>Title</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>"
+    );
+    Html(weld_web::page("Notifications", Some(&user.name), &body)).into_response()
+}
+
+async fn notification_read(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(u) = current_user(&s, &headers) {
+        let _ = s.db.lock().unwrap().mark_notification_read(u.id, id);
+    }
+    Redirect::to("/~notifications").into_response()
+}
+
+async fn notifications_read_all(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(u) = current_user(&s, &headers) {
+        let _ = s.db.lock().unwrap().mark_notifications_read(u.id);
+    }
+    Redirect::to("/~notifications").into_response()
+}
+
+fn watch_toggle_common(
+    s: &AppState,
+    headers: &HeaderMap,
+    kind: &str,
+    entity_id: i64,
+    redirect: &str,
+) -> Response {
+    let user = match current_user(s, headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let _ = s.db.lock().unwrap().toggle_watch(kind, entity_id, user.id);
+    Redirect::to(redirect).into_response()
+}
+
+async fn issue_watch(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    match lookup_issue(&s, &name, number) {
+        Ok((p, i)) => watch_toggle_common(
+            &s,
+            &headers,
+            "issue",
+            i.id,
+            &format!("/projects/{}/~issues/{}", p.path, i.number),
+        ),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn pull_watch(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+) -> Response {
+    match lookup_pull(&s, &name, number) {
+        Ok((p, pr)) => watch_toggle_common(
+            &s,
+            &headers,
+            "pull",
+            pr.id,
+            &format!("/projects/{}/~pulls/{}", p.path, pr.number),
+        ),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn project_watch(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    match lookup_project(&s, &name) {
+        Ok(p) => watch_toggle_common(
+            &s,
+            &headers,
+            "project",
+            p.id,
+            &format!("/projects/{}", p.path),
+        ),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReactionForm {
+    emoji: String,
+}
+
+async fn issue_reaction(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    Form(f): Form<ReactionForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    match lookup_issue(&s, &name, number) {
+        Ok((p, i)) => {
+            let _ =
+                s.db.lock()
+                    .unwrap()
+                    .toggle_reaction("issue", i.id, user.id, f.emoji.trim());
+            Redirect::to(&format!("/projects/{}/~issues/{}", p.path, i.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn pull_reaction(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, number)): Path<(String, i64)>,
+    Form(f): Form<ReactionForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    match lookup_pull(&s, &name, number) {
+        Ok((p, pr)) => {
+            let _ =
+                s.db.lock()
+                    .unwrap()
+                    .toggle_reaction("pull", pr.id, user.id, f.emoji.trim());
+            Redirect::to(&format!("/projects/{}/~pulls/{}", p.path, pr.number)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+fn reactions_block(
+    s: &AppState,
+    kind: &str,
+    entity_id: i64,
+    action: &str,
+    watching: bool,
+) -> String {
+    let counts = {
+        let db = s.db.lock().unwrap();
+        db.reaction_counts(kind, entity_id).unwrap_or_default()
+    };
+    let spans: String = counts
+        .iter()
+        .map(|(emoji, n)| format!("<span>{} {}</span> ", weld_web::esc(emoji), n))
+        .collect();
+    let watch_action = format!("{}/watch", action.trim_end_matches("/reaction"));
+    format!(
+        "<p>{spans}</p>\
+<form method='post' action='{action}' style='display:inline'><select name='emoji'><option>👍</option><option>❤️</option><option>🎉</option><option>👀</option></select> <button class='ghost'>React</button></form> \
+<form method='post' action='{watch_action}' style='display:inline'><button class='ghost'>{}</button></form>",
+        if watching { "Unwatch" } else { "Watch" }
+    )
+}
+
+#[derive(Deserialize)]
+struct ForkForm {
+    name: String,
+    description: String,
+}
+
+async fn project_fork(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<ForkForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let src = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let fork_name = f.name.trim().trim_matches('/');
+    let fork_desc = format!("Fork of {} — {}", src.path, f.description.trim());
+    let created = {
+        let db = s.db.lock().unwrap();
+        db.create_project(fork_name, None, &fork_desc)
+    };
+    let fork = match created {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let src_bare = weld_git::bare_path(&s.data_dir, src.id);
+    let dst_bare = weld_git::bare_path(&s.data_dir, fork.id);
+    if let Err(e) = weld_git::fork_bare(&src_bare, &dst_bare) {
+        return err_page(&s, &headers, &e).into_response();
+    }
+    write_hook_files(&s.data_dir, s.port, fork.id);
+    {
+        let db = s.db.lock().unwrap();
+        let _ = db.audit(Some(user.id), "project.fork", &fork.path);
+        write_protection_conf(&db, &s.data_dir, fork.id);
+    }
+    Redirect::to(&format!("/projects/{}/~files", fork.path)).into_response()
+}
+
+async fn webhooks_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let hooks = {
+        let db = s.db.lock().unwrap();
+        db.list_webhooks(p.id).unwrap_or_default()
+    };
+    let rows: String = hooks
+        .iter()
+        .map(|h| format!(
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td><form method='post' action='/projects/{}/~settings/webhooks/{}/delete'><button class='ghost'>Delete</button></form></td></tr>",
+            weld_web::esc(&h.name),
+            weld_web::esc(&h.url),
+            weld_web::esc(&h.events),
+            weld_web::esc(&p.path),
+            h.id
+        ))
+        .collect();
+    let body = format!(
+        "<div class='card'><h1>Webhooks — {}</h1>\
+<p class='muted'>Events: push, issue.created, pull.opened, pull.merged (comma-separated, or *). Deliveries carry X-Weld-Event and X-Weld-Signature (HMAC-SHA256 hex) headers.</p>\
+<form method='post' action='/projects/{}/~settings/webhooks'>\
+<div class='row'><label>Name</label><input name='name'></div>\
+<div class='row'><label>URL</label><input name='url' type='url' required></div>\
+<div class='row'><label>Events</label><input name='events' value='push'></div>\
+<div class='row'><label>Secret (optional)</label><input name='secret'></div>\
+<button>Create webhook</button></form>\
+<table><thead><tr><th>Name</th><th>URL</th><th>Events</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Webhooks",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct WebhookForm {
+    name: String,
+    url: String,
+    events: String,
+    secret: String,
+}
+
+async fn webhook_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<WebhookForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let _ = s.db.lock().unwrap().create_webhook(
+        p.id,
+        f.name.trim(),
+        f.url.trim(),
+        f.events.trim(),
+        f.secret.trim(),
+    );
+    Redirect::to(&format!("/projects/{}/~settings/webhooks", p.path)).into_response()
+}
+
+async fn webhook_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, i64)>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let _ = s.db.lock().unwrap().delete_webhook(id);
+    Redirect::to(&format!("/projects/{}/~settings/webhooks", name)).into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -6774,6 +7364,29 @@ fn router(state: AppState) -> Router {
         .route("/~password-reset", get(reset_form))
         .route("/~password-reset/request", post(reset_request))
         .route("/~password-reset/consume", post(reset_consume))
+        .route("/~notifications", get(notifications_page))
+        .route("/~notifications/read-all", post(notifications_read_all))
+        .route("/~notifications/{id}/read", post(notification_read))
+        .route("/projects/{name}/~watch", post(project_watch))
+        .route("/projects/{name}/~fork", post(project_fork))
+        .route("/projects/{name}/~issues/{number}/watch", post(issue_watch))
+        .route(
+            "/projects/{name}/~issues/{number}/reaction",
+            post(issue_reaction),
+        )
+        .route("/projects/{name}/~pulls/{number}/watch", post(pull_watch))
+        .route(
+            "/projects/{name}/~pulls/{number}/reaction",
+            post(pull_reaction),
+        )
+        .route(
+            "/projects/{name}/~settings/webhooks",
+            get(webhooks_page).post(webhook_create),
+        )
+        .route(
+            "/projects/{name}/~settings/webhooks/{id}/delete",
+            post(webhook_delete),
+        )
         .route(
             "/projects/{name}/~settings/protection",
             get(protection_page).post(protection_create),

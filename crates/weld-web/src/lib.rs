@@ -70,7 +70,7 @@ pub fn page(title: &str, user: Option<&str>, body: &str) -> String {
 <a class='nav' href='/~builds'>Builds</a><a class='nav' href='/~packages'>Packages</a>\
 <a class='nav' href='/~workspaces'>Workspaces</a><a class='nav' href='/~code-search/text'>Code Search</a></nav>\
 <div class='sidebar-foot'>Weld 0.1.0 (P1)</div></aside>\
-<header class='topbar'><span class='crumb'><a href='/~projects'>Projects</a></span><span class='right'>{account} \
+<header class='topbar'><span class='crumb'><a href='/~projects'>Projects</a></span><span class='right'><a href='/~notifications' title='Notifications'>🔔</a> {account} \
 <a href='/~command-palette' title='Command palette (Ctrl/Cmd-K)'><kbd>⌘</kbd><kbd>K</kbd></a> \
 <button class='ghost' id='theme' title='Toggle color mode'>☀/☾</button></span></header>\
 <main class='main'>{body}</main>\

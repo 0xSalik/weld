@@ -492,6 +492,29 @@ pub fn last_commit_per_path(repo: &Path, rev: &str) -> Result<Vec<LastCommit>, S
     Ok(out)
 }
 
+/// Fork a bare repository via local `git clone --bare`.
+pub fn fork_bare(src: &Path, dst: &Path) -> Result<(), String> {
+    if dst.join("HEAD").exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out = Command::new("git")
+        .args(["clone", "--bare", "-q"])
+        .arg(src)
+        .arg(dst)
+        .output()
+        .map_err(|e| format!("git clone --bare: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "fork clone failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 /// File contents at `rev:path`.
 pub fn show_file(repo: &Path, rev: &str, path: &str) -> Result<String, String> {
     run(repo, &["show", &format!("{rev}:{path}")])

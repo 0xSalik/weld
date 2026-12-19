@@ -2087,6 +2087,18 @@ impl Db {
     }
 }
 
+impl Db {
+    pub fn mark_notification_read(&self, user_id: i64, id: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE notifications SET is_read=1 WHERE user_id=?1 AND id=?2",
+                params![user_id, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
