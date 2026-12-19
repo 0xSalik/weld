@@ -19,6 +19,96 @@ pub struct BuildSpec {
     pub step_templates: Vec<StepTemplate>,
     #[serde(default)]
     pub imports: Vec<SpecImport>,
+    #[serde(default)]
+    pub properties: std::collections::BTreeMap<String, String>,
+}
+
+/// Summarize a report file by kind (JUnit XML, Cobertura XML, Markdown, other).
+pub fn summarize_report(kind: &str, content: &str) -> String {
+    let attr = |tag: &str, name: &str| -> i64 {
+        let mut total = 0i64;
+        let mut rest = content;
+        while let Some(pos) = rest.find(tag) {
+            let seg = &rest[pos..];
+            let end = seg.find('>').unwrap_or(seg.len());
+            let tag_text = &seg[..end];
+            if let Some(v) = tag_text
+                .split_whitespace()
+                .find_map(|w| w.strip_prefix(&format!("{name}=")))
+            {
+                let v = v.trim_matches('"').trim_matches('\'');
+                if let Ok(n) = v.parse::<f64>() {
+                    total += n as i64;
+                }
+            }
+            rest = &seg[end..];
+            if rest.is_empty() {
+                break;
+            }
+        }
+        total
+    };
+    match kind {
+        "junit" => format!(
+            "tests={} failures={} errors={} skipped={}",
+            attr("<testsuite", "tests"),
+            attr("<testsuite", "failures"),
+            attr("<testsuite", "errors"),
+            attr("<testsuite", "skipped")
+        ),
+        "cobertura" | "coverage" => {
+            let lines = attr("<coverage", "line-rate");
+            let _ = lines;
+            // line-rate is a float: extract raw
+            match content.find("line-rate=") {
+                Some(pos) => {
+                    let seg = &content[pos..];
+                    format!("line-rate={}", seg.split_whitespace().next().unwrap_or(""))
+                }
+                None => "coverage report".to_string(),
+            }
+        }
+        "markdown" => content
+            .lines()
+            .find(|l| l.starts_with('#'))
+            .unwrap_or("markdown report")
+            .trim_start_matches('#')
+            .trim()
+            .to_string(),
+        _ => format!("{} report", kind),
+    }
+}
+
+/// Walk an artifacts reports dir: reports/{kind}/{files} -> (kind, filename, summary).
+pub fn scan_reports(reports_dir: &Path) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let Ok(kinds) = std::fs::read_dir(reports_dir) else {
+        return out;
+    };
+    for kind_entry in kinds.flatten() {
+        let kind_path = kind_entry.path();
+        if !kind_path.is_dir() {
+            continue;
+        }
+        let kind = kind_entry.file_name().to_string_lossy().into_owned();
+        let Ok(files) = std::fs::read_dir(&kind_path) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let path = f.path();
+            if !path.is_file() {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let summary = summarize_report(&kind, &content);
+            out.push((
+                kind.clone(),
+                f.file_name().to_string_lossy().into_owned(),
+                summary,
+            ));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -225,6 +315,13 @@ pub fn substitute_params(
     let mut out = text.to_string();
     for (k, v) in params {
         out = out.replace(&format!("@param:{k}@"), v);
+        out = out.replace(&format!("@{k}@"), v);
+        if let Some(secret_name) = k.strip_prefix("secret:") {
+            out = out.replace(&format!("@secret:{secret_name}@"), v);
+        }
+        if let Some(prop_name) = k.strip_prefix("property:") {
+            out = out.replace(&format!("@property:{prop_name}@"), v);
+        }
     }
     out
 }
@@ -304,6 +401,10 @@ pub struct Step {
     pub checksum_files: Option<String>,
     #[serde(default)]
     pub entries: Vec<CacheEntry>,
+    #[serde(default, rename = "filePatterns")]
+    pub file_patterns: Option<String>,
+    #[serde(default)]
+    pub start_page: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -389,7 +490,8 @@ impl Executor {
     pub fn parse(s: &str) -> Executor {
         match s {
             "server-docker" => Executor::ServerDocker,
-            "agent" => Executor::Agent,
+            "agent" | "remote-host" => Executor::Agent,
+            "server-host" => Executor::ServerShell,
             "kubernetes" => Executor::Kubernetes,
             _ => Executor::ServerShell,
         }
@@ -619,6 +721,10 @@ pub fn run_job_in_dir(
         ("WELD_JOB_NAME".to_string(), job.name.clone()),
     ];
     for (k, v) in params {
+        // Secret/property keys substitute textually only; never exported as env vars.
+        if k.contains(':') {
+            continue;
+        }
         owned_envs.push((
             format!("WELD_PARAM_{}", k.to_ascii_uppercase().replace('-', "_")),
             v.clone(),
@@ -750,6 +856,38 @@ pub fn run_job_in_dir(
                     let paths: Vec<String> = step.entries.iter().map(|e| e.path.clone()).collect();
                     pending_cache.push((cache_file, paths));
                 }
+            }
+            other if other.starts_with("Publish") && other.contains("Report") => {
+                let kind = other
+                    .strip_prefix("Publish")
+                    .and_then(|s| s.strip_suffix("Step"))
+                    .and_then(|s| s.strip_suffix("Report"))
+                    .unwrap_or("report")
+                    .to_ascii_lowercase();
+                let patterns = step
+                    .file_patterns
+                    .clone()
+                    .or_else(|| step.artifacts.clone())
+                    .unwrap_or_default();
+                let dest_dir = artifacts_dir.join("reports").join(&kind);
+                if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+                    log.push_str(&format!("  reports dir error: {e}\n"));
+                }
+                let dest = dest_dir.to_string_lossy().into_owned();
+                let (success, out) = sh(
+                    "sh",
+                    &[
+                        "-c",
+                        &format!("cp -r {patterns} \"$1\"/ 2>/dev/null || true; ls \"$1\""),
+                        "sh",
+                        &dest,
+                    ],
+                    workdir,
+                    &envs,
+                )
+                .unwrap_or((false, String::new()));
+                let _ = success;
+                log.push_str(&format!("  published {kind} report: {out}"));
             }
             "PublishArtifactStep" => {
                 let patterns = step.artifacts.clone().unwrap_or_default();

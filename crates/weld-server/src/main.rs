@@ -143,7 +143,7 @@ async fn home(State(s): State<AppState>, headers: HeaderMap) -> Html<String> {
         rows = "<tr><td class='muted'>No projects yet.</td></tr>".into();
     }
     let body = format!(
-        "<div class='card'><h1>Projects</h1><p><a href='/projects/new'>New project</a></p>\
+        "<div class='card'><h1>Projects</h1><p><a href='/projects/new'>New project</a> · <a href='/~import'>Import repository</a></p>\
 <table><thead><tr><th>Path</th><th>Description</th></tr></thead><tbody>{rows}</tbody></table></div>"
     );
     Html(weld_web::page(
@@ -1953,6 +1953,8 @@ fn spawn_server_build(state: AppState, build: weld_db::Build) {
         let bare = weld_git::bare_path(&state.data_dir, build.project_id);
         let spec_text =
             weld_git::show_file(&bare, "HEAD", ".onedev-buildspec.yml").unwrap_or_default();
+        let mut secret_values: Vec<String> = Vec::new();
+        let mut arts_path: Option<PathBuf> = None;
         let (ok, log) = match weld_ci::parse_buildspec(&spec_text) {
             Ok(spec) => match weld_ci::job_named(&spec, &build.job_name) {
                 Some(job) => {
@@ -1963,7 +1965,38 @@ fn spawn_server_build(state: AppState, build: weld_db::Build) {
                         .set_build_status(build.id, "running");
                     let job = job.clone();
                     let templates = resolve_templates(&state, &spec);
-                    let params = parse_build_params(&build.parameters);
+                    let mut params = parse_build_params(&build.parameters);
+                    for (k, v) in &spec.properties {
+                        params
+                            .entry(format!("property:{k}"))
+                            .or_insert_with(|| v.clone());
+                    }
+                    {
+                        let db = state.db.lock().unwrap();
+                        for (sname, enc) in db.all_secrets(build.project_id).unwrap_or_default() {
+                            if let Some(v) = decrypt_secret(&enc) {
+                                if !v.is_empty() {
+                                    secret_values.push(v.clone());
+                                }
+                                params.insert(format!("secret:{sname}"), v);
+                            }
+                        }
+                    }
+                    params
+                        .entry("build_number".to_string())
+                        .or_insert_with(|| build.number.to_string());
+                    params
+                        .entry("build_version".to_string())
+                        .or_insert_with(|| build.number.to_string());
+                    params
+                        .entry("commit_hash".to_string())
+                        .or_insert_with(|| build.commit_oid.clone());
+                    params
+                        .entry("branch".to_string())
+                        .or_insert_with(|| build.branch.clone());
+                    params
+                        .entry("job_name".to_string())
+                        .or_insert_with(|| build.job_name.clone());
                     let bare2 = bare.clone();
                     let branch = build.branch.clone();
                     let arts = state
@@ -1975,6 +2008,7 @@ fn spawn_server_build(state: AppState, build: weld_db::Build) {
                         .join(format!("{}-artifacts", build.id));
                     let exec = weld_ci::Executor::parse(&build.executor);
                     let number = build.number;
+                    arts_path = Some(arts.clone());
                     let cache_dir = state
                         .data_dir
                         .join("site")
@@ -2017,7 +2051,24 @@ fn spawn_server_build(state: AppState, build: weld_db::Build) {
             },
             Err(e) => (false, e),
         };
-        write_build_log(&state.data_dir, build.project_id, build.id, &log);
+        // Mask secrets in the persisted log.
+        let mut masked_log = log.clone();
+        for secret in &secret_values {
+            if !secret.is_empty() {
+                masked_log = masked_log.replace(secret, "***");
+            }
+        }
+        // Register any published reports found in the artifacts dir.
+        if let Some(arts) = &arts_path {
+            for (kind, filename, summary) in weld_ci::scan_reports(&arts.join("reports")) {
+                let _ = state
+                    .db
+                    .lock()
+                    .unwrap()
+                    .add_build_report(build.id, &kind, &filename, &summary, &filename);
+            }
+        }
+        write_build_log(&state.data_dir, build.project_id, build.id, &masked_log);
         if !ok {
             let (watchers, proj_path) = {
                 let db = state.db.lock().unwrap();
@@ -2220,10 +2271,32 @@ async fn build_detail(
         None => return err_page(&s, &headers, "Build not found.").into_response(),
     };
     let log = read_build_log(&s.data_dir, p.id, b.id);
+    let reports = {
+        let db = s.db.lock().unwrap();
+        db.list_build_reports(b.id).unwrap_or_default()
+    };
+    let reports_html = if reports.is_empty() {
+        String::new()
+    } else {
+        let rows: String = reports
+            .iter()
+            .map(|r| {
+                format!(
+                    "<li>{} — {} <a href='/projects/{}/~builds/{}/reports/{}'>download</a></li>\n",
+                    weld_web::esc(&r.kind),
+                    weld_web::esc(&r.summary),
+                    weld_web::esc(&p.path),
+                    b.id,
+                    weld_web::esc(&r.filename)
+                )
+            })
+            .collect();
+        format!("<h2>Reports</h2><ul>{rows}</ul>")
+    };
     let body = format!(
         "<div class='card'><h1>Build #{} — {}</h1><p>{} · {} · {} · {}</p>\
 <form method='post' action='/projects/{}/~builds/{}/cancel'><button class='ghost'>Cancel</button></form>\
-<pre id='log'>{}</pre>\
+{reports_html}<pre id='log'>{}</pre>\
 <script>setInterval(async()=>{{let r=await fetch('/projects/{}/~builds/{}/log');document.getElementById('log').textContent=await r.text();}},2000);</script></div>",
         b.number,
         weld_web::esc(&b.job_name),
@@ -6939,6 +7012,269 @@ async fn admin_group_add_member(
     Redirect::to("/~admin/users").into_response()
 }
 
+fn random_bytes(n: usize) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut buf = vec![0u8; n];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    }
+    buf
+}
+
+fn secret_key_bytes() -> [u8; 32] {
+    if let Ok(hex) = std::env::var("WELD_SECRET_KEY") {
+        if hex.len() == 64 {
+            let mut key = [0u8; 32];
+            let mut ok = true;
+            for i in 0..32 {
+                match u8::from_str_radix(&hex[2 * i..2 * i + 2], 16) {
+                    Ok(b) => key[i] = b,
+                    Err(_) => ok = false,
+                }
+            }
+            if ok {
+                return key;
+            }
+        }
+    }
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            "WELD_SECRET_KEY not set to 64 hex chars; using dev fallback key for secret encryption"
+        );
+    });
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(b"weld-dev-secret-key-change-me");
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn encrypt_secret(plain: &str) -> String {
+    use aes_gcm::{aead::Aead as _, Aes256Gcm, KeyInit as _, Nonce};
+    let cipher = Aes256Gcm::new_from_slice(&secret_key_bytes()).expect("32-byte key");
+    let nonce_bytes = random_bytes(12);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, plain.as_bytes())
+        .expect("aes-gcm encrypt");
+    let mut out = nonce_bytes;
+    out.extend(ct);
+    b64_encode_std(&out)
+}
+
+fn decrypt_secret(enc: &str) -> Option<String> {
+    use aes_gcm::{aead::Aead as _, Aes256Gcm, KeyInit as _, Nonce};
+    let raw = b64_decode(enc)?;
+    if raw.len() < 13 {
+        return None;
+    }
+    let cipher = Aes256Gcm::new_from_slice(&secret_key_bytes()).ok()?;
+    let nonce = Nonce::from_slice(&raw[..12]);
+    let pt = cipher.decrypt(nonce, &raw[12..]).ok()?;
+    String::from_utf8(pt).ok()
+}
+
+async fn secrets_page(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let names = {
+        let db = s.db.lock().unwrap();
+        db.secret_names(p.id).unwrap_or_default()
+    };
+    let rows: String = names
+        .iter()
+        .map(|n| format!(
+            "<tr><td>{}</td><td><form method='post' action='/projects/{}/~settings/secrets/delete'><input type='hidden' name='name' value='{}'><button class='ghost'>Delete</button></form></td></tr>",
+            weld_web::esc(n),
+            weld_web::esc(&p.path),
+            weld_web::esc(n)
+        ))
+        .collect();
+    let body = format!(
+        "<div class='card'><h1>Secrets — {}</h1>\
+<p class='muted'>Values are AES-GCM encrypted at rest (key from <code>WELD_SECRET_KEY</code>) and substituted as <code>@secret:name@</code> in build commands. They are masked in build logs and never sent to agents.</p>\
+<form method='post' action='/projects/{}/~settings/secrets'>\
+<div class='row'><label>Name</label><input name='name' required></div>\
+<div class='row'><label>Value</label><input name='value' type='password' required></div>\
+<button>Save secret</button></form>\
+<table><thead><tr><th>Name</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Secrets",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SecretForm {
+    name: String,
+    value: String,
+}
+
+async fn secret_save(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<SecretForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let enc = encrypt_secret(&f.value);
+    let _ = s.db.lock().unwrap().set_secret(p.id, f.name.trim(), &enc);
+    Redirect::to(&format!("/projects/{}/~settings/secrets", p.path)).into_response()
+}
+
+#[derive(Deserialize)]
+struct SecretDeleteForm {
+    name: String,
+}
+
+async fn secret_delete(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<SecretDeleteForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let _ = s.db.lock().unwrap().delete_secret(p.id, f.name.trim());
+    Redirect::to(&format!("/projects/{}/~settings/secrets", p.path)).into_response()
+}
+
+async fn report_download(
+    State(s): State<AppState>,
+    Path((name, id, filename)): Path<(String, i64, String)>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    if filename.contains('/') || filename.contains("..") {
+        return (StatusCode::BAD_REQUEST, "invalid filename").into_response();
+    }
+    let root = s
+        .data_dir
+        .join("site")
+        .join("projects")
+        .join(p.id.to_string())
+        .join("builds")
+        .join(format!("{id}-artifacts"))
+        .join("reports");
+    let mut found: Option<PathBuf> = None;
+    if let Ok(kinds) = std::fs::read_dir(&root) {
+        for kind in kinds.flatten() {
+            let candidate = kind.path().join(&filename);
+            if candidate.is_file() {
+                found = Some(candidate);
+                break;
+            }
+        }
+    }
+    let Some(path) = found else {
+        return (StatusCode::NOT_FOUND, "report not found").into_response();
+    };
+    let content_type = if filename.ends_with(".xml") {
+        "application/xml"
+    } else if filename.ends_with(".md") {
+        "text/markdown"
+    } else if filename.ends_with(".html") {
+        "text/html"
+    } else {
+        "application/octet-stream"
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => ([(header::CONTENT_TYPE, content_type)], Bytes::from(bytes)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn import_page(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let body = "<div class='card'><h1>Import repository</h1>\
+<p class='muted'>Clone any git URL (http/https/ssh/file path) into a new Weld project.</p>\
+<form method='post' action='/~import'>\
+<div class='row'><label>Project name</label><input name='name' required></div>\
+<div class='row'><label>Repository URL</label><input name='url' required placeholder='https://github.com/org/repo.git'></div>\
+<div class='row'><label>Description</label><input name='description'></div>\
+<button>Import</button></form></div>";
+    Html(weld_web::page("Import", Some(&user.name), body)).into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportForm {
+    name: String,
+    url: String,
+    description: String,
+}
+
+async fn import_submit(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<ImportForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let url = f.url.trim().to_string();
+    if url.is_empty() || url.starts_with('-') {
+        return err_page(&s, &headers, "invalid repository URL").into_response();
+    }
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.create_project(f.name.trim(), None, f.description.trim())
+    };
+    let project = match project {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let dest = weld_git::bare_path(&s.data_dir, project.id);
+    let result = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let dest = dest.clone();
+        move || weld_git::fork_bare(std::path::Path::new(&url), &dest)
+    })
+    .await;
+    // fork_bare clones from a local path; for URLs git clone handles both.
+    match result {
+        Ok(Ok(())) => {
+            write_hook_files(&s.data_dir, s.port, project.id);
+            let _ =
+                s.db.lock()
+                    .unwrap()
+                    .audit(Some(user.id), "project.import", &project.path);
+            Redirect::to(&format!("/projects/{}/~files", project.path)).into_response()
+        }
+        Ok(Err(e)) => err_page(&s, &headers, &format!("import clone failed: {e}")).into_response(),
+        Err(e) => err_page(&s, &headers, &format!("import worker failed: {e}")).into_response(),
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -7576,6 +7912,19 @@ fn router(state: AppState) -> Router {
         )
         .route("/~admin/groups", post(admin_group_create))
         .route("/~admin/groups/{id}/members", post(admin_group_add_member))
+        .route(
+            "/projects/{name}/~settings/secrets",
+            get(secrets_page).post(secret_save),
+        )
+        .route(
+            "/projects/{name}/~settings/secrets/delete",
+            post(secret_delete),
+        )
+        .route(
+            "/projects/{name}/~builds/{id}/reports/{filename}",
+            get(report_download),
+        )
+        .route("/~import", get(import_page).post(import_submit))
         .route("/internal/push", post(internal_push))
         .route("/~profile", get(profile_page))
         .route("/~profile/ssh-keys", post(ssh_key_add))

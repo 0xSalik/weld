@@ -14,6 +14,7 @@ pub const MIGRATION_0008: &str = include_str!("../migrations/0008_features.sql")
 pub const MIGRATION_0009: &str = include_str!("../migrations/0009_protection.sql");
 pub const MIGRATION_0010: &str = include_str!("../migrations/0010_ssh.sql");
 pub const MIGRATION_0011: &str = include_str!("../migrations/0011_identity.sql");
+pub const MIGRATION_0012: &str = include_str!("../migrations/0012_secrets_reports.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -94,6 +95,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0011)
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0012)
             .map_err(|e| e.to_string())?;
         self.ensure_column("users", "totp_secret", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("users", "totp_enabled", "INTEGER NOT NULL DEFAULT 0")?;
@@ -2105,6 +2109,117 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildReport {
+    pub id: i64,
+    pub kind: String,
+    pub name: String,
+    pub summary: String,
+    pub filename: String,
+}
+
+impl Db {
+    pub fn set_secret(&self, project_id: i64, name: &str, value_enc: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO project_secrets(project_id,name,value_enc) VALUES(?1,?2,?3) ON CONFLICT(project_id,name) DO UPDATE SET value_enc=?3",
+                params![project_id, name, value_enc],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn secret_names(&self, project_id: i64) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM project_secrets WHERE project_id=?1 ORDER BY name")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![project_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn secret_value(&self, project_id: i64, name: &str) -> Result<Option<String>, String> {
+        let v: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_enc FROM project_secrets WHERE project_id=?1 AND name=?2",
+                params![project_id, name],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(v)
+    }
+    pub fn all_secrets(&self, project_id: i64) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name,value_enc FROM project_secrets WHERE project_id=?1 ORDER BY name")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+    pub fn delete_secret(&self, project_id: i64, name: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM project_secrets WHERE project_id=?1 AND name=?2",
+                params![project_id, name],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn add_build_report(
+        &self,
+        build_id: i64,
+        kind: &str,
+        name: &str,
+        summary: &str,
+        filename: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO build_reports(build_id,kind,name,summary,filename) VALUES(?1,?2,?3,?4,?5)",
+                params![build_id, kind, name, summary, filename],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn list_build_reports(&self, build_id: i64) -> Result<Vec<BuildReport>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id,kind,name,summary,filename FROM build_reports WHERE build_id=?1 ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![build_id], |r| {
+                Ok(BuildReport {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    name: r.get(2)?,
+                    summary: r.get(3)?,
+                    filename: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 }
 
