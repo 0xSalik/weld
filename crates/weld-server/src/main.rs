@@ -5040,6 +5040,326 @@ async fn helm_index(
     ([(header::CONTENT_TYPE, "application/yaml")], yaml).into_response()
 }
 
+async fn cargo_config(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let base = request_base(&headers);
+    axum::Json(serde_json::json!({
+        "dl": format!("{base}/cargo/{}/api/v1/crates/{{crate}}/{{version}}/download", p.path),
+        // No trailing slash: cargo joins "{api}/api/v1/..." itself.
+        "api": format!("{base}/cargo/{}", p.path)
+    }))
+    .into_response()
+}
+
+async fn cargo_index(
+    State(s): State<AppState>,
+    Path((name, path)): Path<(String, String)>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let krate = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let packs = {
+        let db = s.db.lock().unwrap();
+        db.list_packs(Some(p.id), Some("cargo"), Some(&krate))
+            .unwrap_or_default()
+    };
+    let crates_only: Vec<&weld_db::Pack> = packs
+        .iter()
+        .filter(|pk| !pk.filename.ends_with(".meta.json"))
+        .collect();
+    if crates_only.is_empty() {
+        return (StatusCode::NOT_FOUND, "crate not found").into_response();
+    }
+    // Deps sidecars published alongside each .crate.
+    let mut deps_by_version: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::new();
+    for pk in packs
+        .iter()
+        .filter(|pk| pk.filename.ends_with(".meta.json"))
+    {
+        if let Ok(bytes) = std::fs::read(blob_path(&s.data_dir, p.id, &pk.blob_sha256)) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                deps_by_version.insert(
+                    pk.version.clone(),
+                    v.get("deps").cloned().unwrap_or(serde_json::json!([])),
+                );
+            }
+        }
+    }
+    let mut body = String::new();
+    for pk in &crates_only {
+        let deps = deps_by_version
+            .get(&pk.version)
+            .cloned()
+            .filter(|d| !d.is_null())
+            .unwrap_or_else(|| serde_json::json!([]));
+        body.push_str(
+            &serde_json::json!({
+                "name": pk.name,
+                "vers": pk.version,
+                "deps": deps,
+                "cksum": pk.blob_sha256,
+                "features": {},
+                "yanked": false,
+                "links": null
+            })
+            .to_string(),
+        );
+        body.push('\n');
+    }
+    ([(header::CONTENT_TYPE, "text/plain")], body).into_response()
+}
+
+async fn cargo_download(
+    State(s): State<AppState>,
+    Path((name, krate, version)): Path<(String, String, String)>,
+) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let filename = format!("{}-{}.crate", krate.to_ascii_lowercase(), version);
+    let pack = {
+        let db = s.db.lock().unwrap();
+        db.pack_by_filename(p.id, &filename).ok().flatten()
+    };
+    let Some(pack) = pack else {
+        return (StatusCode::NOT_FOUND, "crate file not found").into_response();
+    };
+    match std::fs::read(blob_path(&s.data_dir, p.id, &pack.blob_sha256)) {
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            Bytes::from(bytes),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+fn cargo_auth(s: &AppState, headers: &HeaderMap) -> Option<weld_db::User> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let creds = raw.strip_prefix("Basic ").unwrap_or(raw).trim();
+    let decoded = if raw.starts_with("Basic ") {
+        String::from_utf8(b64_decode(creds)?).ok()?
+    } else {
+        creds.to_string()
+    };
+    let (name, pass) = decoded.split_once(':')?;
+    let db = s.db.lock().ok()?;
+    let user = db.user_by_name(name).ok()??;
+    weld_auth::verify_password(pass, &user.pass_hash).then_some(user)
+}
+
+fn read_u32le(b: &[u8], pos: &mut usize) -> Option<u32> {
+    let slice = b.get(*pos..*pos + 4)?;
+    *pos += 4;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// `cargo publish` endpoint: PUT /cargo/{project}/api/v1/crates/new
+/// Body: u32-LE metadata length + metadata JSON, then per file
+/// u32-LE name length + name + u32-LE data length + data.
+/// Reconstructs the .crate tar.gz and stores it as a cargo pack;
+/// dependencies are persisted in a `{name}-{version}.crate.meta.json`
+/// sidecar pack for sparse-index generation.
+async fn cargo_publish(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    mut req: Request<Body>,
+) -> Response {
+    let Some(_user) = cargo_auth(&s, &headers) else {
+        return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({"errors":[{"detail":"authentication required (token = username:password)"}]}))).into_response();
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    let body: Bytes = axum::body::to_bytes(std::mem::take(req.body_mut()), 256 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let err = |msg: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"errors":[{"detail":msg}]})),
+        )
+            .into_response()
+    };
+    let mut pos = 0usize;
+    let Some(meta_len) = read_u32le(&body, &mut pos) else {
+        return err("missing metadata length");
+    };
+    let meta_len = meta_len as usize;
+    let Some(meta_bytes) = body.get(pos..pos + meta_len) else {
+        return err("truncated metadata");
+    };
+    pos += meta_len;
+    let meta: serde_json::Value = match serde_json::from_slice(meta_bytes) {
+        Ok(v) => v,
+        Err(e) => return err(&format!("metadata json: {e}")),
+    };
+    tracing::debug!(target: "weld::cargo", "meta keys={:?} files={} next_bytes={:02x?}", meta.as_object().map(|o| o.keys().collect::<Vec<_>>()), meta["files"], &body[pos..(pos+64).min(body.len())]);
+    let crate_name = meta["name"].as_str().unwrap_or_default().to_string();
+    let crate_version = meta["vers"]
+        .as_str()
+        .or_else(|| meta["version"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    if crate_name.is_empty() || crate_version.is_empty() {
+        return err("metadata missing name/version");
+    }
+    // Modern cargo: a single u32-length-prefixed .crate tarball follows metadata.
+    let mut direct_tarball: Option<Vec<u8>> = None;
+    {
+        let mut p2 = pos;
+        if let Some(tlen) = read_u32le(&body, &mut p2) {
+            let tlen = tlen as usize;
+            if body.get(p2..p2 + 2) == Some(&[0x1f, 0x8b]) && p2 + tlen <= body.len() {
+                direct_tarball = body.get(p2..p2 + tlen).map(|b| b.to_vec());
+            }
+        }
+    }
+    // Collect files: prefer metadata.files names; fall back to reading to EOF.
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    if direct_tarball.is_none() {
+        let meta_files: Vec<String> = meta["files"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| f["name"].as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Inline base64 data (some protocol variants) takes precedence.
+        let mut used_inline = false;
+        if let Some(arr) = meta["files"].as_array() {
+            for f in arr {
+                if let Some(data_b64) = f["data"].as_str().filter(|d| !d.is_empty()) {
+                    if let Some(bytes) = b64_decode(data_b64) {
+                        files.push((f["name"].as_str().unwrap_or_default().to_string(), bytes));
+                        used_inline = true;
+                    }
+                }
+            }
+        }
+        if !used_inline {
+            let expected = meta_files.len();
+            loop {
+                if pos >= body.len() || (expected > 0 && files.len() >= expected) {
+                    break;
+                }
+                let Some(name_len) = read_u32le(&body, &mut pos) else {
+                    break;
+                };
+                let Some(name_bytes) = body.get(pos..pos + name_len as usize) else {
+                    return err("truncated file name");
+                };
+                let fname = String::from_utf8_lossy(name_bytes).into_owned();
+                pos += name_len as usize;
+                let Some(data_len) = read_u32le(&body, &mut pos) else {
+                    return err("truncated file data length");
+                };
+                let Some(data) = body.get(pos..pos + data_len as usize) else {
+                    return err("truncated file data");
+                };
+                pos += data_len as usize;
+                files.push((fname, data.to_vec()));
+            }
+        }
+    }
+    if files.is_empty() && direct_tarball.is_none() {
+        return err("no files in publish payload");
+    }
+    // Reconstruct the .crate tarball: {name}-{version}/<files...>
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("weld-cargo-pub-{}-{nonce}", std::process::id()));
+    let root_name = format!("{crate_name}-{crate_version}");
+    let pkg_dir = tmp.join(&root_name);
+    let result = (|| -> Result<Vec<u8>, String> {
+        if let Some(t) = direct_tarball {
+            return Ok(t);
+        }
+        std::fs::create_dir_all(&pkg_dir).map_err(|e| e.to_string())?;
+        for (fname, data) in &files {
+            if fname.contains("..") || fname.starts_with('/') {
+                return Err(format!("invalid file path in crate: {fname}"));
+            }
+            let dest = pkg_dir.join(fname);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&dest, data).map_err(|e| e.to_string())?;
+        }
+        let tar_path = tmp.join("crate.tar.gz");
+        let out = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&tar_path)
+            .arg("-C")
+            .arg(&tmp)
+            .arg(&root_name)
+            .output()
+            .map_err(|e| format!("tar: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "tar failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        std::fs::read(&tar_path).map_err(|e| e.to_string())
+    })();
+    let tarball = match result {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return err(&e);
+        }
+    };
+    let _ = std::fs::remove_dir_all(&tmp);
+    let filename = format!("{crate_name}-{crate_version}.crate");
+    match store_pack(
+        &s,
+        p.id,
+        "cargo",
+        &crate_name.to_ascii_lowercase(),
+        &crate_version,
+        &filename,
+        &tarball,
+    ) {
+        Ok(_) => {
+            // Persist deps for sparse-index generation.
+            let deps = if meta["deps"].is_null() {
+                meta["dependencies"].clone()
+            } else {
+                meta["deps"].clone()
+            };
+            let sidecar = serde_json::json!({"deps": deps}).to_string();
+            let _ = store_pack(
+                &s,
+                p.id,
+                "cargo",
+                &crate_name.to_ascii_lowercase(),
+                &crate_version,
+                &format!("{crate_name}-{crate_version}.crate.meta.json"),
+                sidecar.as_bytes(),
+            );
+            axum::Json(serde_json::json!({"crate": {"name": crate_name, "id": crate_name, "versions": [crate_version]}})).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -5182,6 +5502,7 @@ async fn git_fallback(
 ) -> Response {
     let path = uri.path().to_string();
     let Some(rest) = path.strip_prefix("/projects/") else {
+        tracing::debug!(target: "weld::http", method = %req.method(), path = %path, "unmatched route");
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
     let Some((name, sub)) = rest.split_once(".git") else {
@@ -5641,6 +5962,13 @@ fn router(state: AppState) -> Router {
         )
         .route("/helm/{name}/api/charts", put(helm_push))
         .route("/helm/{name}/index.yaml", get(helm_index))
+        .route("/cargo/{name}/index/config.json", get(cargo_config))
+        .route("/cargo/{name}/index/{*path}", get(cargo_index))
+        .route(
+            "/cargo/{name}/api/v1/crates/{crate}/{version}/download",
+            get(cargo_download),
+        )
+        .route("/cargo/{name}/api/v1/crates/new", put(cargo_publish))
         .route("/~code-search/text", get(code_search_text))
         .route("/~code-search/files", get(code_search_files))
         .route("/~code-search/symbols", get(code_search_symbols))
