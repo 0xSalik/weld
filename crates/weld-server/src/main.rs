@@ -1026,12 +1026,57 @@ async fn code_comments(
         let db = s.db.lock().unwrap();
         db.list_code_comments(p.id).unwrap_or_default()
     };
-    let rows: String = comments.iter().map(|c| format!(
-        "<li>{}:{} — {}{} <form method='post' action='/projects/{}/~code-comments/{}/resolve' style='display:inline'><button class='ghost'>Resolve</button></form></li>",
-        weld_web::esc(&c.path), c.line_start, weld_web::esc(&c.body),
-        if c.resolved { " (resolved)" } else { "" },
-        weld_web::esc(&p.path), c.id
-    )).collect();
+    // Remap comment positions through later commits using the stored line snapshot.
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let head_oid = weld_git::head_oid(&bare);
+    let mut file_lines: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for c in &comments {
+        if !file_lines.contains_key(&c.path) {
+            let content = weld_git::show_file(&bare, "HEAD", &c.path).unwrap_or_default();
+            file_lines.insert(
+                c.path.clone(),
+                content.lines().map(|l| l.trim().to_string()).collect(),
+            );
+        }
+    }
+    let rows: String = comments
+        .iter()
+        .map(|c| {
+            let (disp_line, note) = if c.commit_oid == head_oid || c.line_text.is_empty() {
+                (c.line_start, String::new())
+            } else if let Some(lines) = file_lines.get(&c.path) {
+                let orig = c.line_start.max(1) as usize;
+                match lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| **l == c.line_text)
+                    .min_by_key(|(idx, _)| idx.abs_diff(orig.saturating_sub(1)))
+                {
+                    Some((idx, _)) => (
+                        (idx + 1) as i64,
+                        format!(" (remapped {} → {}, was @{})", c.line_start, idx + 1, &c.commit_oid[..c.commit_oid.len().min(8)]),
+                    ),
+                    None => (
+                        c.line_start,
+                        format!(" (line moved/removed since @{})", &c.commit_oid[..c.commit_oid.len().min(8)]),
+                    ),
+                }
+            } else {
+                (c.line_start, String::new())
+            };
+            format!(
+                "<li>{}:{} — {}{}{} <form method='post' action='/projects/{}/~code-comments/{}/resolve' style='display:inline'><button class='ghost'>Resolve</button></form></li>",
+                weld_web::esc(&c.path),
+                disp_line,
+                weld_web::esc(&c.body),
+                if c.resolved { " (resolved)" } else { "" },
+                weld_web::esc(&note),
+                weld_web::esc(&p.path),
+                c.id
+            )
+        })
+        .collect();
     let body = format!(
         "<div class='card'><h1>Code Comments — {}</h1><ul>{rows}</ul>\
 <form method='post' action='/projects/{}/~code-comments'>\
@@ -6759,6 +6804,141 @@ async fn webhook_delete(
     Redirect::to(&format!("/projects/{}/~settings/webhooks", name)).into_response()
 }
 
+fn require_admin(s: &AppState, headers: &HeaderMap) -> Option<weld_db::User> {
+    let u = current_user(s, headers)?;
+    if u.is_admin {
+        Some(u)
+    } else {
+        None
+    }
+}
+
+async fn admin_users_page(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(admin) = require_admin(&s, &headers) else {
+        return (StatusCode::FORBIDDEN, "admin access required").into_response();
+    };
+    let (users, groups) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.list_users().unwrap_or_default(),
+            db.list_groups().unwrap_or_default(),
+        )
+    };
+    let user_rows: String = users
+        .iter()
+        .map(|u| format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>\
+<form method='post' action='/~admin/users/{}/toggle-disabled' style='display:inline'><button class='ghost'>{}</button></form> \
+<form method='post' action='/~admin/users/{}/toggle-admin' style='display:inline'><button class='ghost'>{}</button></form></td></tr>",
+            weld_web::esc(&u.name),
+            weld_web::esc(&u.email),
+            if u.is_admin { "admin" } else { "-" },
+            if u.disabled { "disabled" } else { "active" },
+            u.id,
+            if u.disabled { "Enable" } else { "Disable" },
+            u.id,
+            if u.is_admin { "Demote" } else { "Promote" }
+        ))
+        .collect();
+    let group_rows: String = groups
+        .iter()
+        .map(|(gid, gname)| {
+            let members = {
+                let db = s.db.lock().unwrap();
+                db.group_members(*gid).unwrap_or_default().join(", ")
+            };
+            format!(
+                "<li><b>{}</b>: {} <form method='post' action='/~admin/groups/{}/members' style='display:inline'><input name='username' placeholder='username'> <button class='ghost'>Add member</button></form></li>",
+                weld_web::esc(gname),
+                weld_web::esc(&members),
+                gid
+            )
+        })
+        .collect();
+    let body = format!(
+        "<div class='card'><h1>Administration — users</h1>\
+<table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>{user_rows}</tbody></table></div>\
+<div class='card'><h2>Groups</h2><ul>{group_rows}</ul>\
+<form method='post' action='/~admin/groups'><input name='name' placeholder='group name' required> <button>Create group</button></form></div>"
+    );
+    Html(weld_web::page("Administration", Some(&admin.name), &body)).into_response()
+}
+
+async fn admin_user_toggle_disabled(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if require_admin(&s, &headers).is_none() {
+        return (StatusCode::FORBIDDEN, "admin access required").into_response();
+    }
+    let current = {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(id).ok().flatten()
+    };
+    if let Some(u) = current {
+        let _ = s.db.lock().unwrap().set_user_disabled(id, !u.disabled);
+    }
+    Redirect::to("/~admin/users").into_response()
+}
+
+async fn admin_user_toggle_admin(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if require_admin(&s, &headers).is_none() {
+        return (StatusCode::FORBIDDEN, "admin access required").into_response();
+    }
+    let current = {
+        let db = s.db.lock().unwrap();
+        db.user_by_id(id).ok().flatten()
+    };
+    if let Some(u) = current {
+        let _ = s.db.lock().unwrap().set_user_admin(id, !u.is_admin);
+    }
+    Redirect::to("/~admin/users").into_response()
+}
+
+async fn admin_group_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<NameForm>,
+) -> Response {
+    if require_admin(&s, &headers).is_none() {
+        return (StatusCode::FORBIDDEN, "admin access required").into_response();
+    }
+    let _ = s.db.lock().unwrap().create_group(f.name.trim());
+    Redirect::to("/~admin/users").into_response()
+}
+
+#[derive(Deserialize)]
+struct GroupMemberForm {
+    username: String,
+}
+
+async fn admin_group_add_member(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(gid): Path<i64>,
+    Form(f): Form<GroupMemberForm>,
+) -> Response {
+    if require_admin(&s, &headers).is_none() {
+        return (StatusCode::FORBIDDEN, "admin access required").into_response();
+    }
+    let uid = {
+        let db = s.db.lock().unwrap();
+        db.user_by_name(f.username.trim())
+            .ok()
+            .flatten()
+            .map(|u| u.id)
+    };
+    if let Some(uid) = uid {
+        let _ = s.db.lock().unwrap().add_group_member(gid, uid);
+    }
+    Redirect::to("/~admin/users").into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -7185,8 +7365,44 @@ async fn commit_view(
     };
     let bare = weld_git::bare_path(&s.data_dir, p.id);
     let text = weld_git::show_revision(&bare, &oid).unwrap_or_default();
+    // GPG signature verification against the author's registered keys.
+    let sig_badge = {
+        let author_email = weld_git::commit_author_email(&bare, &oid).unwrap_or_default();
+        let author = {
+            let db = s.db.lock().unwrap();
+            db.user_by_email(&author_email).ok().flatten()
+        };
+        match author {
+            Some(author) => {
+                let keys = {
+                    let db = s.db.lock().unwrap();
+                    db.list_gpg_keys(author.id).unwrap_or_default()
+                };
+                match keys.first() {
+                    Some(key) => {
+                        match weld_git::verify_commit_signature(&bare, &oid, &key.public_key) {
+                            Ok(msg) => format!(
+                                "<p>{} Signature: <code>{}</code></p>",
+                                if msg.starts_with("verified") {
+                                    "✓"
+                                } else {
+                                    "✗"
+                                },
+                                weld_web::esc(&msg)
+                            ),
+                            Err(e) => {
+                                format!("<p class='muted'>Signature: {}</p>", weld_web::esc(&e))
+                            }
+                        }
+                    }
+                    None => String::new(),
+                }
+            }
+            None => String::new(),
+        }
+    };
     let body = format!(
-        "<div class='card'><h1>Commit {}</h1><pre>{}</pre></div>",
+        "<div class='card'><h1>Commit {}</h1>{sig_badge}<pre>{}</pre></div>",
         weld_web::esc(&oid),
         weld_web::esc(&text)
     );
@@ -7349,6 +7565,17 @@ fn router(state: AppState) -> Router {
         .route("/projects/{name}/~storage/cleanup", post(storage_cleanup))
         .route("/~dashboards", get(dashboards_page).post(dashboard_create))
         .route("/~admin/audit", get(audit_page))
+        .route("/~admin/users", get(admin_users_page))
+        .route(
+            "/~admin/users/{id}/toggle-disabled",
+            post(admin_user_toggle_disabled),
+        )
+        .route(
+            "/~admin/users/{id}/toggle-admin",
+            post(admin_user_toggle_admin),
+        )
+        .route("/~admin/groups", post(admin_group_create))
+        .route("/~admin/groups/{id}/members", post(admin_group_add_member))
         .route("/internal/push", post(internal_push))
         .route("/~profile", get(profile_page))
         .route("/~profile/ssh-keys", post(ssh_key_add))

@@ -515,6 +515,139 @@ pub fn fork_bare(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Author email of a commit.
+pub fn commit_author_email(repo: &Path, oid: &str) -> Result<String, String> {
+    Ok(run(repo, &["log", "-1", "--format=%ae", oid])?
+        .trim()
+        .to_string())
+}
+
+/// Verify a commit's gpgsig against an armored public key using the
+/// system `gpg` binary in a throwaway keyring. Returns a status line.
+pub fn verify_commit_signature(
+    repo: &Path,
+    oid: &str,
+    armored_pubkey: &str,
+) -> Result<String, String> {
+    let raw = run(repo, &["cat-file", "commit", oid])?;
+    // Reconstruct the signed content byte-exactly: the commit object minus
+    // the gpgsig header block. Git stores the armor inside gpgsig, so strip
+    // its BEGIN/END lines before re-wrapping.
+    let mut content = String::new();
+    let mut sig_lines: Vec<String> = Vec::new();
+    let mut in_sig = false;
+    let mut in_body = false;
+    for chunk in raw.split_inclusive('\n') {
+        let line = chunk.trim_end_matches('\n');
+        if in_body {
+            content.push_str(chunk);
+            continue;
+        }
+        if line.is_empty() {
+            in_body = true;
+            content.push_str(chunk);
+            continue;
+        }
+        if in_sig && line.starts_with(' ') {
+            sig_lines.push(line[1..].to_string());
+            continue;
+        }
+        in_sig = false;
+        if let Some(rest) = line.strip_prefix("gpgsig ") {
+            in_sig = true;
+            sig_lines.push(rest.to_string());
+            continue;
+        }
+        content.push_str(chunk);
+    }
+    let sig_body: Vec<&str> = sig_lines
+        .iter()
+        .map(|l| l.as_str())
+        .filter(|l| *l != "-----BEGIN PGP SIGNATURE-----" && *l != "-----END PGP SIGNATURE-----")
+        .collect();
+    if sig_body.is_empty() {
+        return Err("commit has no gpgsig header".into());
+    }
+    let signature = format!(
+        "-----BEGIN PGP SIGNATURE-----\n{}\n-----END PGP SIGNATURE-----\n",
+        sig_body.join("\n")
+    );
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let home = std::env::temp_dir().join(format!(
+        "weld-gpg-verify-{}-{}-{}",
+        std::process::id(),
+        nonce,
+        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<String, String> {
+        std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700));
+        }
+        let gpg = |args: &[&str], stdin_data: Option<&str>| -> Result<(bool, String), String> {
+            use std::io::Write as _;
+            let mut child = Command::new("gpg")
+                .env("GNUPGHOME", &home)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("gpg spawn (is gpg installed?): {e}"))?;
+            if let Some(data) = stdin_data {
+                if let Some(mut si) = child.stdin.take() {
+                    let _ = si.write_all(data.as_bytes());
+                }
+            }
+            let out = child.wait_with_output().map_err(|e| e.to_string())?;
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            Ok((out.status.success(), text))
+        };
+        let _ = gpg(&["--batch", "--import"], Some(armored_pubkey))?;
+        let sig_file = home.join("sig.asc");
+        let content_file = home.join("content");
+        std::fs::write(&sig_file, &signature).map_err(|e| e.to_string())?;
+        std::fs::write(&content_file, &content).map_err(|e| e.to_string())?;
+        let (ok, out) = gpg(
+            &[
+                "--batch",
+                "--status-fd=1",
+                "--verify",
+                sig_file.to_string_lossy().as_ref(),
+                content_file.to_string_lossy().as_ref(),
+            ],
+            None,
+        )?;
+        let summary = out
+            .lines()
+            .find(|l| {
+                l.contains("Good signature")
+                    || l.contains("BAD signature")
+                    || l.contains("ERRSIG")
+                    || l.contains("VALIDSIG")
+            })
+            .unwrap_or("no signature verdict from gpg")
+            .to_string();
+        Ok(format!(
+            "{}: {}",
+            if ok {
+                "verified"
+            } else {
+                "verification failed"
+            },
+            summary
+        ))
+    })();
+    let _ = std::fs::remove_dir_all(&home);
+    result
+}
+
 /// File contents at `rev:path`.
 pub fn show_file(repo: &Path, rev: &str, path: &str) -> Result<String, String> {
     run(repo, &["show", &format!("{rev}:{path}")])

@@ -1590,6 +1590,15 @@ impl Db {
         }
         Ok(out)
     }
+    pub fn set_user_admin(&self, id: i64, admin: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE users SET is_admin=?1 WHERE id=?2",
+                params![admin as i64, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub fn set_user_disabled(&self, id: i64, disabled: bool) -> Result<(), String> {
         self.conn
             .execute(
