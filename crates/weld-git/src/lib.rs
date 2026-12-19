@@ -50,7 +50,7 @@ pub fn init_bare(path: &Path) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let out = Command::new("git")
-        .args(["init", "--bare", "-q"])
+        .args(["init", "--bare", "-q", "-b", "main"])
         .arg(path)
         .output()
         .map_err(|e| format!("failed to run git: {e}"))?;

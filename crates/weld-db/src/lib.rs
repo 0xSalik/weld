@@ -6,6 +6,7 @@ use std::path::Path;
 pub const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 pub const MIGRATION_0002: &str = include_str!("../migrations/0002_pulls.sql");
 pub const MIGRATION_0003: &str = include_str!("../migrations/0003_issues.sql");
+pub const MIGRATION_0004: &str = include_str!("../migrations/0004_builds.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -58,6 +59,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0003)
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0004)
             .map_err(|e| e.to_string())
     }
 
@@ -720,6 +724,168 @@ impl Db {
             &format!("{name}@weld.invalid"),
             "!", /* locked: cannot log in */
         )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Build {
+    pub id: i64,
+    pub project_id: i64,
+    pub number: i64,
+    pub job_name: String,
+    pub branch: String,
+    pub commit_oid: String,
+    pub status: String,
+    pub executor: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Agent {
+    pub id: i64,
+    pub name: String,
+    pub token: String,
+    pub attributes: String,
+}
+
+fn build_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Build> {
+    Ok(Build {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        number: r.get(2)?,
+        job_name: r.get(3)?,
+        branch: r.get(4)?,
+        commit_oid: r.get(5)?,
+        status: r.get(6)?,
+        executor: r.get(7)?,
+    })
+}
+
+impl Db {
+    pub fn create_build(
+        &self,
+        project_id: i64,
+        job_name: &str,
+        branch: &str,
+        commit_oid: &str,
+        executor: &str,
+    ) -> Result<Build, String> {
+        // Build numbers are per-project sequential via a dedicated counter row
+        // keyed by negative project id to avoid colliding with issue/PR numbers.
+        let number = self.allocate_number(-project_id)?;
+        self.conn.execute(
+            "INSERT INTO builds(project_id,number,job_name,branch,commit_oid,executor) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![project_id, number, job_name, branch, commit_oid, executor],
+        ).map_err(|e| e.to_string())?;
+        self.build_by_id(self.conn.last_insert_rowid())?
+            .ok_or_else(|| "build vanished".into())
+    }
+    pub fn build_by_id(&self, id: i64) -> Result<Option<Build>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,number,job_name,branch,commit_oid,status,executor FROM builds WHERE id=?1").map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![id], build_from_row)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn list_builds(
+        &self,
+        project_id: Option<i64>,
+        job_name: Option<&str>,
+    ) -> Result<Vec<Build>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,number,job_name,branch,commit_oid,status,executor FROM builds ORDER BY id DESC LIMIT 200").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], build_from_row)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            let b = r.map_err(|e| e.to_string())?;
+            if project_id.map(|p| p == b.project_id).unwrap_or(true)
+                && job_name.map(|j| j == b.job_name).unwrap_or(true)
+            {
+                out.push(b);
+            }
+        }
+        Ok(out)
+    }
+    pub fn set_build_status(&self, id: i64, status: &str) -> Result<(), String> {
+        self.conn.execute("UPDATE builds SET status=?1, finished_at=CASE WHEN ?1 IN ('success','failed','cancelled') THEN datetime('now') ELSE finished_at END WHERE id=?2", params![status, id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn next_queued_agent_build(&self) -> Result<Option<Build>, String> {
+        let mut stmt = self.conn.prepare("SELECT id,project_id,number,job_name,branch,commit_oid,status,executor FROM builds WHERE status='queued' AND executor='agent' ORDER BY id LIMIT 1").map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map([], build_from_row)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn create_agent(&self, name: &str, token: &str, attributes: &str) -> Result<Agent, String> {
+        self.conn
+            .execute(
+                "INSERT INTO agents(name,token,attributes) VALUES(?1,?2,?3)",
+                params![name, token, attributes],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Agent {
+            id: self.conn.last_insert_rowid(),
+            name: name.to_string(),
+            token: token.to_string(),
+            attributes: attributes.to_string(),
+        })
+    }
+    pub fn agent_by_token(&self, token: &str) -> Result<Option<Agent>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,name,token,attributes FROM agents WHERE token=?1")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![token], |r| {
+                Ok(Agent {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    token: r.get(2)?,
+                    attributes: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+    pub fn touch_agent(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE agents SET last_seen_at=datetime('now') WHERE id=?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn list_agents(&self) -> Result<Vec<Agent>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,name,token,attributes FROM agents ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Agent {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    token: r.get(2)?,
+                    attributes: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 }
 

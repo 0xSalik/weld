@@ -1458,6 +1458,534 @@ async fn service_desk_create(
     }
 }
 
+fn build_log_path(data_dir: &std::path::Path, project_id: i64, build_id: i64) -> PathBuf {
+    data_dir
+        .join("site")
+        .join("projects")
+        .join(project_id.to_string())
+        .join("builds")
+        .join(format!("{build_id}.log"))
+}
+
+fn write_build_log(data_dir: &std::path::Path, project_id: i64, build_id: i64, log: &str) {
+    let path = build_log_path(data_dir, project_id, build_id);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, log);
+}
+
+fn read_build_log(data_dir: &std::path::Path, project_id: i64, build_id: i64) -> String {
+    std::fs::read_to_string(build_log_path(data_dir, project_id, build_id)).unwrap_or_default()
+}
+
+fn spawn_server_build(state: AppState, build: weld_db::Build) {
+    tokio::spawn(async move {
+        let bare = weld_git::bare_path(&state.data_dir, build.project_id);
+        let spec_text =
+            weld_git::show_file(&bare, "HEAD", ".onedev-buildspec.yml").unwrap_or_default();
+        let (ok, log) = match weld_ci::parse_buildspec(&spec_text) {
+            Ok(spec) => match weld_ci::job_named(&spec, &build.job_name) {
+                Some(job) => {
+                    let _ = state
+                        .db
+                        .lock()
+                        .unwrap()
+                        .set_build_status(build.id, "running");
+                    let job = job.clone();
+                    let bare2 = bare.clone();
+                    let branch = build.branch.clone();
+                    let arts = state
+                        .data_dir
+                        .join("site")
+                        .join("projects")
+                        .join(build.project_id.to_string())
+                        .join("builds")
+                        .join(format!("{}-artifacts", build.id));
+                    let exec = weld_ci::Executor::parse(&build.executor);
+                    let number = build.number;
+                    let result = tokio::task::spawn_blocking(move || {
+                        weld_ci::run_job_on_bare(&bare2, &branch, &job, &arts, exec, number)
+                    })
+                    .await
+                    .unwrap_or((false, "executor panicked".to_string()));
+                    result
+                }
+                None => (
+                    false,
+                    format!(
+                        "job '{}' not found in .onedev-buildspec.yml (spec jobs: {})",
+                        build.job_name,
+                        spec.jobs
+                            .iter()
+                            .map(|j| j.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ),
+            },
+            Err(e) => (false, e),
+        };
+        write_build_log(&state.data_dir, build.project_id, build.id, &log);
+        let db = state.db.lock().unwrap();
+        let current = db.build_by_id(build.id).ok().flatten();
+        if current.map(|b| b.status).as_deref() != Some("cancelled") {
+            let _ = db.set_build_status(build.id, if ok { "success" } else { "failed" });
+        }
+    });
+}
+
+#[derive(Deserialize)]
+struct BuildRunForm {
+    job_name: String,
+    branch: String,
+    executor: String,
+}
+
+async fn builds_list(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let builds = {
+        let db = s.db.lock().unwrap();
+        db.list_builds(Some(p.id), None).unwrap_or_default()
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let spec_text = weld_git::show_file(&bare, "HEAD", ".onedev-buildspec.yml").unwrap_or_default();
+    let job_names: Vec<String> = weld_ci::parse_buildspec(&spec_text)
+        .map(|sp| sp.jobs.iter().map(|j| j.name.clone()).collect())
+        .unwrap_or_default();
+    let job_opts: String = job_names
+        .iter()
+        .map(|j| format!("<option value='{}'>", weld_web::esc(j)))
+        .collect();
+    let rows: String = builds
+        .iter()
+        .map(|b| format!(
+            "<tr><td><a href='/projects/{}/~builds/{}'>#{}</a></td><td>{}</td><td>{}</td><td>{}</td><td><img src='/projects/{}/~builds/{}/badge.svg'></td></tr>",
+            weld_web::esc(&p.path),
+            b.id,
+            b.number,
+            weld_web::esc(&b.job_name),
+            weld_web::esc(&b.branch),
+            weld_web::esc(&b.status),
+            weld_web::esc(&p.path),
+            weld_web::esc(&b.job_name)
+        ))
+        .collect();
+    let ci_hint = if spec_text.is_empty() {
+        format!("<p>Enable CI/CD by adding <a href='/projects/{}/~ci'>.onedev-buildspec.yml</a> (GUI editor)</p>", weld_web::esc(&p.path))
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "<div class='card'><h1>Builds — {}</h1>{ci_hint}\
+<form method='post' action='/projects/{}/~builds'>\
+<input name='job_name' list='jobs' placeholder='job name' required><datalist id='jobs'>{job_opts}</datalist> \
+<input name='branch' value='main' placeholder='branch'> \
+<select name='executor'><option>server-shell</option><option>server-docker</option><option>agent</option></select> \
+<button>Run job</button></form>\
+<table><thead><tr><th>#</th><th>Job</th><th>Branch</th><th>Status</th><th>Badge</th></tr></thead><tbody>{rows}</tbody></table></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path)
+    );
+    Html(weld_web::page(
+        "Builds",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn build_run(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<BuildRunForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let oid = weld_git::head_oid(&bare);
+    let branch = if f.branch.trim().is_empty() {
+        "main".to_string()
+    } else {
+        f.branch.trim().to_string()
+    };
+    let executor = if f.executor.trim().is_empty() {
+        "server-shell".to_string()
+    } else {
+        f.executor.trim().to_string()
+    };
+    let created = {
+        let db = s.db.lock().unwrap();
+        db.create_build(p.id, f.job_name.trim(), &branch, &oid, &executor)
+    };
+    match created {
+        Ok(b) => {
+            if executor != "agent" {
+                spawn_server_build(s.clone(), b.clone());
+            }
+            Redirect::to(&format!("/projects/{}/~builds/{}", p.path, b.id)).into_response()
+        }
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+async fn builds_global(State(s): State<AppState>, headers: HeaderMap) -> Html<String> {
+    let user = current_user(&s, &headers);
+    let builds = {
+        let db = s.db.lock().unwrap();
+        db.list_builds(None, None).unwrap_or_default()
+    };
+    let rows: String = builds
+        .iter()
+        .map(|b| {
+            format!(
+                "<tr><td>{} #{}</td><td>{}</td><td>{}</td></tr>",
+                b.project_id,
+                b.number,
+                weld_web::esc(&b.job_name),
+                weld_web::esc(&b.status)
+            )
+        })
+        .collect();
+    Html(weld_web::page(
+        "Builds",
+        user.as_ref().map(|u| u.name.as_str()),
+        &format!("<div class='card'><h1>Builds</h1><table><tbody>{rows}</tbody></table></div>"),
+    ))
+}
+
+async fn build_detail(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, i64)>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let b = {
+        let db = s.db.lock().unwrap();
+        db.build_by_id(id).ok().flatten()
+    };
+    let b = match b {
+        Some(b) => b,
+        None => return err_page(&s, &headers, "Build not found.").into_response(),
+    };
+    let log = read_build_log(&s.data_dir, p.id, b.id);
+    let body = format!(
+        "<div class='card'><h1>Build #{} — {}</h1><p>{} · {} · {} · {}</p>\
+<form method='post' action='/projects/{}/~builds/{}/cancel'><button class='ghost'>Cancel</button></form>\
+<pre id='log'>{}</pre>\
+<script>setInterval(async()=>{{let r=await fetch('/projects/{}/~builds/{}/log');document.getElementById('log').textContent=await r.text();}},2000);</script></div>",
+        b.number,
+        weld_web::esc(&b.job_name),
+        weld_web::esc(&b.status),
+        weld_web::esc(&b.branch),
+        weld_web::esc(&b.executor),
+        weld_web::esc(&b.commit_oid),
+        weld_web::esc(&p.path),
+        b.id,
+        weld_web::esc(&log),
+        weld_web::esc(&p.path),
+        b.id
+    );
+    Html(weld_web::page(
+        "Build",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn build_log(State(s): State<AppState>, Path((name, id)): Path<(String, i64)>) -> Response {
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "project not found").into_response(),
+    };
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        read_build_log(&s.data_dir, p.id, id),
+    )
+        .into_response()
+}
+
+async fn build_cancel(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, i64)>,
+) -> Response {
+    let _ = current_user(&s, &headers);
+    let _ = s.db.lock().unwrap().set_build_status(id, "cancelled");
+    Redirect::to(&format!("/projects/{}/~builds/{id}", name)).into_response()
+}
+
+async fn build_badge(
+    State(s): State<AppState>,
+    Path((name, job)): Path<(String, String)>,
+) -> Response {
+    let (status, color) = match lookup_project(&s, &name) {
+        Ok(p) => {
+            let builds = {
+                let db = s.db.lock().unwrap();
+                db.list_builds(Some(p.id), Some(&job)).unwrap_or_default()
+            };
+            let st = builds
+                .first()
+                .map(|b| b.status.clone())
+                .unwrap_or_else(|| "none".into());
+            let c = match st.as_str() {
+                "success" => "#1BC5BD",
+                "failed" | "cancelled" => "#F64E60",
+                "running" | "queued" => "#FFA800",
+                _ => "#7E8299",
+            };
+            (st, c)
+        }
+        Err(_) => ("none".to_string(), "#7E8299"),
+    };
+    let label = format!("{}: {}", weld_web::esc(&job), weld_web::esc(&status));
+    let width = 40 + label.len() * 7;
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='20'><rect width='{width}' height='20' rx='3' fill='{color}'/><text x='6' y='14' font-family='sans-serif' font-size='11' fill='#fff'>{label}</text></svg>"
+    );
+    ([(header::CONTENT_TYPE, "image/svg+xml")], svg).into_response()
+}
+
+#[derive(Deserialize)]
+struct CiForm {
+    job_name: String,
+    commands: String,
+}
+
+async fn ci_editor(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let current = weld_git::show_file(&bare, "HEAD", ".onedev-buildspec.yml").unwrap_or_default();
+    let entries = weld_git::ls_tree(&bare, "HEAD", "").unwrap_or_default();
+    let file_names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+    let suggestion = weld_ci::suggest_job(&file_names);
+    let (sug_name, sug_cmds) = suggestion.unwrap_or(("build", "echo hello\n"));
+    let body = format!(
+        "<div class='card'><h1>CI/CD editor — {}</h1>\
+<p>Suggested job: <b>{}</b></p>\
+<form method='post' action='/projects/{}/~ci/save'>\
+<div class='row'><label>Job name</label><input name='job_name' value='{}' required></div>\
+<div class='row'><label>Commands (shell)</label><textarea name='commands' rows='8'>{}</textarea></div>\
+<button>Save .onedev-buildspec.yml</button></form>\
+<h2>Current .onedev-buildspec.yml</h2><pre>{}</pre></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(sug_name),
+        weld_web::esc(&p.path),
+        weld_web::esc(sug_name),
+        weld_web::esc(sug_cmds),
+        weld_web::esc(&current)
+    );
+    Html(weld_web::page(
+        "CI editor",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+async fn ci_save(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<CiForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let p = match lookup_project(&s, &name) {
+        Ok(p) => p,
+        Err(e) => return err_page(&s, &headers, &e).into_response(),
+    };
+    let yaml = weld_ci::render_simple_spec(f.job_name.trim(), &f.commands);
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    match weld_git::commit_file(
+        &bare,
+        ".onedev-buildspec.yml",
+        &yaml,
+        "add buildspec via CI editor",
+        &user.name,
+        &user.email,
+    ) {
+        Ok(()) => Redirect::to(&format!("/projects/{}/~builds", p.path)).into_response(),
+        Err(e) => err_page(&s, &headers, &e).into_response(),
+    }
+}
+
+// ---- Agent protocol ----
+
+#[derive(Deserialize)]
+struct AgentRegisterForm {
+    name: String,
+    attributes: String,
+}
+
+async fn agent_register(
+    State(s): State<AppState>,
+    axum::Json(f): axum::Json<AgentRegisterForm>,
+) -> Response {
+    let token = weld_auth::new_token();
+    let created = {
+        let db = s.db.lock().unwrap();
+        db.create_agent(&f.name, &token, &f.attributes)
+    };
+    match created {
+        Ok(a) => axum::Json(serde_json::json!({"agent_id": a.id, "token": token})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+fn agent_by_token_value(s: &AppState, token: &str) -> Option<weld_db::Agent> {
+    let db = s.db.lock().ok()?;
+    let agent = db.agent_by_token(token).ok()??;
+    let _ = db.touch_agent(agent.id);
+    Some(agent)
+}
+
+#[derive(Deserialize)]
+struct TokenForm {
+    token: String,
+}
+
+async fn agent_heartbeat(
+    State(s): State<AppState>,
+    axum::Json(f): axum::Json<TokenForm>,
+) -> Response {
+    match agent_by_token_value(&s, &f.token) {
+        Some(_) => axum::Json(serde_json::json!({"ok": true})).into_response(),
+        None => (StatusCode::UNAUTHORIZED, "bad agent token").into_response(),
+    }
+}
+
+async fn agent_claim(State(s): State<AppState>, axum::Json(f): axum::Json<TokenForm>) -> Response {
+    let Some(_agent) = agent_by_token_value(&s, &f.token) else {
+        return (StatusCode::UNAUTHORIZED, "bad agent token").into_response();
+    };
+    let next = {
+        let db = s.db.lock().unwrap();
+        db.next_queued_agent_build().ok().flatten()
+    };
+    let Some(b) = next else {
+        return axum::Json(serde_json::json!({"job": null})).into_response();
+    };
+    let _ = s.db.lock().unwrap().set_build_status(b.id, "running");
+    let bare = weld_git::bare_path(&s.data_dir, b.project_id);
+    let spec = weld_git::show_file(&bare, "HEAD", ".onedev-buildspec.yml").unwrap_or_default();
+    axum::Json(serde_json::json!({
+        "job": {
+            "build_id": b.id,
+            "number": b.number,
+            "project_id": b.project_id,
+            "job_name": b.job_name,
+            "branch": b.branch,
+            "spec": spec,
+            "archive_url": format!("/agent/builds/{}/archive", b.id)
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AgentTokenQuery {
+    token: String,
+}
+
+async fn agent_archive(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<AgentTokenQuery>,
+) -> Response {
+    let Some(_agent) = agent_by_token_value(&s, &q.token) else {
+        return (StatusCode::UNAUTHORIZED, "bad agent token").into_response();
+    };
+    let b = {
+        let db = s.db.lock().unwrap();
+        db.build_by_id(id).ok().flatten()
+    };
+    let Some(b) = b else {
+        return (StatusCode::NOT_FOUND, "build not found").into_response();
+    };
+    let bare = weld_git::bare_path(&s.data_dir, b.project_id);
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&bare)
+        .args(["archive", "--format=tar.gz", &b.branch])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => (
+            [(header::CONTENT_TYPE, "application/gzip")],
+            axum::body::Bytes::from(o.stdout),
+        )
+            .into_response(),
+        Ok(o) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AgentLogForm {
+    token: String,
+    log: String,
+    status: String,
+}
+
+async fn agent_submit_log(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    axum::Json(f): axum::Json<AgentLogForm>,
+) -> Response {
+    let Some(_agent) = agent_by_token_value(&s, &f.token) else {
+        return (StatusCode::UNAUTHORIZED, "bad agent token").into_response();
+    };
+    let b = {
+        let db = s.db.lock().unwrap();
+        db.build_by_id(id).ok().flatten()
+    };
+    let Some(b) = b else {
+        return (StatusCode::NOT_FOUND, "build not found").into_response();
+    };
+    write_build_log(&s.data_dir, b.project_id, b.id, &f.log);
+    let status = if f.status == "success" {
+        "success"
+    } else {
+        "failed"
+    };
+    let _ = s.db.lock().unwrap().set_build_status(b.id, status);
+    axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -1905,6 +2433,19 @@ fn router(state: AppState) -> Router {
             "/projects/{name}/~service-desk",
             get(service_desk_page).post(service_desk_create),
         )
+        .route("/~builds", get(builds_global))
+        .route("/projects/{name}/~builds", get(builds_list).post(build_run))
+        .route("/projects/{name}/~builds/{id}", get(build_detail))
+        .route("/projects/{name}/~builds/{id}/log", get(build_log))
+        .route("/projects/{name}/~builds/{id}/cancel", post(build_cancel))
+        .route("/projects/{name}/~builds/{job}/badge.svg", get(build_badge))
+        .route("/projects/{name}/~ci", get(ci_editor))
+        .route("/projects/{name}/~ci/save", post(ci_save))
+        .route("/agent/register", post(agent_register))
+        .route("/agent/heartbeat", post(agent_heartbeat))
+        .route("/agent/claim", post(agent_claim))
+        .route("/agent/builds/{id}/archive", get(agent_archive))
+        .route("/agent/builds/{id}/log", post(agent_submit_log))
         .fallback(git_fallback)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
