@@ -314,11 +314,12 @@ async fn project_overview(
     let log = weld_git::log_oneline(&bare, "HEAD", 5).unwrap_or_default();
     let body = format!(
         "<div class='card'><h1>{}</h1><p class='muted'>id: {}</p><p>{}</p>\
-<p><a href='/projects/{}/~files'>Files</a> · <a href='#'>Commits</a></p>\
+<p><a href='/projects/{}/~files'>Files</a> · <a href='/projects/{}/~commits'>Commits</a></p>\
 <h2>Files ({})</h2><ul>{}</ul><h2>Recent commits</h2><pre>{}</pre></div>",
         weld_web::esc(&p.path),
         p.id,
         weld_web::esc(&p.description),
+        weld_web::esc(&p.path),
         weld_web::esc(&p.path),
         entries.len(),
         entries
@@ -381,6 +382,52 @@ async fn project_files(
     .into_response()
 }
 
+async fn project_commits(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let user = current_user(&s, &headers);
+    let project = {
+        let db = s.db.lock().unwrap();
+        db.project_by_path(&name).ok().flatten()
+    };
+    let p = match project {
+        Some(p) => p,
+        None => return err_page(&s, &headers, "Project not found.").into_response(),
+    };
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let log = weld_git::log_oneline(&bare, "HEAD", 20).unwrap_or_default();
+    let branches = weld_git::branches(&bare).unwrap_or_default();
+    let tags = weld_git::tags(&bare).unwrap_or_default();
+    let list = |items: &[String]| {
+        if items.is_empty() {
+            "<li class='muted'>None</li>".to_string()
+        } else {
+            items
+                .iter()
+                .map(|i| format!("<li>{}</li>", weld_web::esc(i)))
+                .collect()
+        }
+    };
+    let body = format!(
+        "<div class='card'><h1>Commits — {}</h1><p><a href='/projects/{}'>Overview</a> · <a href='/projects/{}/~files'>Files</a></p>\
+<h2>Branches</h2><ul>{}</ul><h2>Tags</h2><ul>{}</ul><h2>Log</h2><pre>{}</pre></div>",
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path),
+        weld_web::esc(&p.path),
+        list(&branches),
+        list(&tags),
+        weld_web::esc(&log.join("\n"))
+    );
+    Html(weld_web::page(
+        &format!("{} ~commits", p.path),
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(home))
@@ -393,6 +440,7 @@ fn router(state: AppState) -> Router {
         .route("/projects/new", get(new_project_form).post(create_project))
         .route("/projects/{name}", get(project_overview))
         .route("/projects/{name}/~files", get(project_files))
+        .route("/projects/{name}/~commits", get(project_commits))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             |State(s): State<AppState>,

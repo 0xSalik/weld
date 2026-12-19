@@ -116,6 +116,33 @@ pub fn log_oneline(repo: &Path, rev: &str, n: usize) -> Result<Vec<String>, Stri
     }
 }
 
+/// File contents at `rev:path`.
+pub fn show_file(repo: &Path, rev: &str, path: &str) -> Result<String, String> {
+    run(repo, &["show", &format!("{rev}:{path}")])
+}
+
+/// Branch short names (`refs/heads/*`).
+pub fn branches(repo: &Path) -> Result<Vec<String>, String> {
+    refs(repo, "refs/heads")
+}
+
+/// Tag short names (`refs/tags/*`).
+pub fn tags(repo: &Path) -> Result<Vec<String>, String> {
+    refs(repo, "refs/tags")
+}
+
+fn refs(repo: &Path, pattern: &str) -> Result<Vec<String>, String> {
+    let raw = run(
+        repo,
+        &["for-each-ref", "--format=%(refname:short)", pattern],
+    )?;
+    Ok(raw
+        .lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +157,52 @@ mod tests {
         init_bare(&bare).unwrap();
         assert!(bare.join("HEAD").exists());
         assert!(ls_tree(&bare, "HEAD", "").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_then_list_read() {
+        if ensure_git().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("weld-git-push-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        let bare = dir.join("r.git");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(&work, &["config", "user.email", "t@example.com"]);
+        git(&work, &["config", "user.name", "Tester"]);
+        std::fs::write(work.join("README.md"), "# Demo\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "initial commit"]);
+        init_bare(&bare).unwrap();
+        git(&work, &["push", "-q", bare.to_str().unwrap(), "main"]);
+        git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+        let entries = ls_tree(&bare, "HEAD", "").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "README.md");
+        assert!(show_file(&bare, "HEAD", "README.md")
+            .unwrap()
+            .contains("# Demo"));
+        assert!(log_oneline(&bare, "HEAD", 5).unwrap()[0].contains("initial commit"));
+        assert_eq!(branches(&bare).unwrap(), vec!["main".to_string()]);
+        assert!(tags(&bare).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
