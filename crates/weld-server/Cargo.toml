@@ -31,6 +31,7 @@ ammonia = "4"
 sha1 = "0.10"
 flate2 = "1"
 aes-gcm = "0.10"
+zip = "2"
 portable-pty = "0.8"
 rsa = { version = "0.9", features = ["sha2"] }
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }

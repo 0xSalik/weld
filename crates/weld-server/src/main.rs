@@ -8541,6 +8541,247 @@ fn import_old_projects(
     Ok(imported)
 }
 
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn xml_field(block: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    let start = block.find(&open)? + open.len();
+    let end = block[start..].find(&close)? + start;
+    Some(xml_unescape(block[start..end].trim()))
+}
+
+fn xml_entities(xml: &str, type_name: &str) -> Vec<String> {
+    let marker = format!("<io.onedev.server.model.{type_name}");
+    let close = format!("</io.onedev.server.model.{type_name}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find(&marker) {
+        let tail = &rest[pos..];
+        match tail.find(&close) {
+            Some(end) => {
+                out.push(tail[..end + close.len()].to_string());
+                rest = &tail[end + close.len()..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// Import a database backup zip produced by the reference server's
+/// `backup-db` command (per-table XML files), optionally copying bare
+/// repositories from its `site/projects` tree. Passwords are NOT migrated
+/// (users get locked random passwords and use the reset flow).
+fn import_backup(
+    db: &Db,
+    data_dir: &std::path::Path,
+    zip_path: &std::path::Path,
+    site_dir: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut tables: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        let mut content = String::new();
+        use std::io::Read as _;
+        let _ = entry.read_to_string(&mut content);
+        tables.insert(name, content);
+    }
+    let table = |n: &str| tables.get(n).cloned().unwrap_or_default();
+
+    // Users (skip negative system ids; map them to the service-desk user).
+    let mut emails: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    for block in xml_entities(&table("EmailAddresss.xml"), "EmailAddress") {
+        if xml_field(&block, "primary").as_deref() == Some("true") {
+            if let (Some(owner), Some(value)) = (
+                xml_field(&block, "owner").and_then(|v| v.parse().ok()),
+                xml_field(&block, "value"),
+            ) {
+                emails.insert(owner, value);
+            }
+        }
+    }
+    let fallback_author = db.system_user("service-desk")?.id;
+    let mut user_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    let mut users_created = 0;
+    for block in xml_entities(&table("Users.xml"), "User") {
+        let Some(old_id) = xml_field(&block, "id").and_then(|v| v.parse::<i64>().ok()) else {
+            continue;
+        };
+        if old_id < 0 {
+            user_map.insert(old_id, fallback_author);
+            continue;
+        }
+        let name = xml_field(&block, "name").unwrap_or_else(|| format!("user{old_id}"));
+        let email = emails
+            .get(&old_id)
+            .cloned()
+            .unwrap_or_else(|| format!("{name}@imported.invalid"));
+        let disabled = xml_field(&block, "disabled").as_deref() == Some("true");
+        let mapped = match db.user_by_name(&name) {
+            Ok(Some(u)) => u.id,
+            _ => {
+                let hash = weld_auth::hash_password(&weld_auth::new_token()).unwrap_or_default();
+                match db.create_user(&name, &email, &hash) {
+                    Ok(u) => {
+                        users_created += 1;
+                        if disabled {
+                            let _ = db.set_user_disabled(u.id, true);
+                        }
+                        u.id
+                    }
+                    Err(_) => fallback_author,
+                }
+            }
+        };
+        user_map.insert(old_id, mapped);
+    }
+
+    // Projects (+ optional repo copy)
+    let mut project_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    let mut project_paths: std::collections::HashMap<i64, String> =
+        std::collections::HashMap::new();
+    for block in xml_entities(&table("Projects.xml"), "Project") {
+        let Some(old_id) = xml_field(&block, "id").and_then(|v| v.parse::<i64>().ok()) else {
+            continue;
+        };
+        let path = xml_field(&block, "path").unwrap_or_else(|| format!("imported-{old_id}"));
+        let name = xml_field(&block, "name").unwrap_or_else(|| path.clone());
+        let new_id = match db.project_by_path(&path) {
+            Ok(Some(p)) => p.id,
+            _ => match db.create_project(&path, None, &format!("Imported project {name}")) {
+                Ok(p) => p.id,
+                Err(_) => continue,
+            },
+        };
+        project_map.insert(old_id, new_id);
+        project_paths.insert(old_id, path.clone());
+        if let Some(site) = site_dir {
+            let src_dir = site.join(old_id.to_string());
+            let candidates = [
+                src_dir.clone(),
+                src_dir.join("git"),
+                src_dir.join("repository"),
+            ];
+            if let Some(repo) = candidates
+                .iter()
+                .find(|c| c.join("HEAD").exists() && c.join("objects").exists())
+            {
+                let dest = weld_git::bare_path(data_dir, new_id);
+                if !dest.join("HEAD").exists() {
+                    let _ = copy_dir_recursive(repo, &dest.clone());
+                }
+            }
+        }
+    }
+
+    // Issue field labels: issue old-id -> "Name=Value" list
+    let mut issue_labels: std::collections::HashMap<i64, Vec<String>> =
+        std::collections::HashMap::new();
+    for block in xml_entities(&table("IssueFields.xml"), "IssueField") {
+        if let (Some(issue), Some(name), Some(value)) = (
+            xml_field(&block, "issue").and_then(|v| v.parse::<i64>().ok()),
+            xml_field(&block, "name"),
+            xml_field(&block, "value"),
+        ) {
+            if !value.is_empty() {
+                issue_labels
+                    .entry(issue)
+                    .or_default()
+                    .push(format!("{name}={value}"));
+            }
+        }
+    }
+
+    let mut issues_created = 0;
+    for block in xml_entities(&table("Issues.xml"), "Issue") {
+        let (Some(old_id), Some(old_proj), Some(number)) = (
+            xml_field(&block, "id").and_then(|v| v.parse::<i64>().ok()),
+            xml_field(&block, "project").and_then(|v| v.parse::<i64>().ok()),
+            xml_field(&block, "number").and_then(|v| v.parse::<i64>().ok()),
+        ) else {
+            continue;
+        };
+        let Some(&new_proj) = project_map.get(&old_proj) else {
+            continue;
+        };
+        let title = xml_field(&block, "title").unwrap_or_default();
+        let body = xml_field(&block, "description").unwrap_or_default();
+        let state = xml_field(&block, "state").unwrap_or_else(|| "Open".to_string());
+        let labels = issue_labels
+            .get(&old_id)
+            .cloned()
+            .unwrap_or_default()
+            .join(", ");
+        let author = xml_field(&block, "submitter")
+            .and_then(|v| v.parse::<i64>().ok())
+            .and_then(|o| user_map.get(&o).copied())
+            .unwrap_or(fallback_author);
+        if db
+            .import_issue(new_proj, number, &title, &body, &state, &labels, author)
+            .is_ok()
+        {
+            issues_created += 1;
+        }
+    }
+
+    let mut pulls_created = 0;
+    for block in xml_entities(&table("PullRequests.xml"), "PullRequest") {
+        let (Some(number), Some(old_target_proj)) = (
+            xml_field(&block, "number").and_then(|v| v.parse::<i64>().ok()),
+            xml_field(&block, "targetProject").and_then(|v| v.parse::<i64>().ok()),
+        ) else {
+            continue;
+        };
+        let Some(&new_proj) = project_map.get(&old_target_proj) else {
+            continue;
+        };
+        let status = xml_field(&block, "status")
+            .unwrap_or_else(|| "OPEN".to_string())
+            .to_ascii_lowercase();
+        let state = match status.as_str() {
+            "merged" => "merged",
+            "closed" | "discarded" => "discarded",
+            _ => "open",
+        };
+        let author = xml_field(&block, "submitter")
+            .and_then(|v| v.parse::<i64>().ok())
+            .and_then(|o| user_map.get(&o).copied())
+            .unwrap_or(fallback_author);
+        let imported = db.import_pull(
+            new_proj,
+            number,
+            &xml_field(&block, "title").unwrap_or_default(),
+            &xml_field(&block, "description").unwrap_or_default(),
+            state,
+            &xml_field(&block, "sourceBranch").unwrap_or_default(),
+            &xml_field(&block, "targetBranch").unwrap_or_default(),
+            author,
+            "CREATE_MERGE_COMMIT_IF_NECESSARY",
+        );
+        if imported.is_ok() {
+            pulls_created += 1;
+        }
+    }
+
+    Ok(format!(
+        "import complete: {} users, {} projects, {} issues, {} pull requests (passwords not migrated; users should use password reset)",
+        users_created,
+        project_map.len(),
+        issues_created,
+        pulls_created
+    ))
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -8552,7 +8793,9 @@ async fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     // Subcommand may appear before or after flags (e.g. `--data-dir X import <path>`).
-    let cmd = if args.iter().any(|a| a == "import") {
+    let cmd = if args.iter().any(|a| a == "import-backup") {
+        "import-backup"
+    } else if args.iter().any(|a| a == "import") {
         "import"
     } else if args.iter().any(|a| a == "check") {
         "check"
@@ -8581,6 +8824,25 @@ async fn main() {
             db_path.display()
         );
         return;
+    }
+
+    if cmd == "import-backup" {
+        let pos = args.iter().position(|a| a == "import-backup").unwrap_or(0);
+        let Some(zip_src) = args.get(pos + 1) else {
+            eprintln!("usage: weld import-backup <backup.zip> [site-projects-dir]");
+            std::process::exit(2);
+        };
+        let site_dir = args.get(pos + 2).map(|s| std::path::Path::new(s.as_str()));
+        match import_backup(&db, &cfg.data_dir, std::path::Path::new(zip_src), site_dir) {
+            Ok(msg) => {
+                println!("{msg}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("import-backup failed: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if cmd == "import" {

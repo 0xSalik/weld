@@ -2223,6 +2223,57 @@ impl Db {
     }
 }
 
+impl Db {
+    /// Insert an issue with an explicit number (backup import), bumping the shared counter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_issue(
+        &self,
+        project_id: i64,
+        number: i64,
+        title: &str,
+        body: &str,
+        state: &str,
+        labels: &str,
+        author_id: i64,
+    ) -> Result<Issue, String> {
+        self.conn.execute(
+            "INSERT INTO issues(project_id,number,title,body,state,labels,author_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![project_id, number, title, body, state, labels, author_id],
+        ).map_err(|e| e.to_string())?;
+        self.bump_counter(project_id, number)?;
+        self.issue_by_number(project_id, number)?
+            .ok_or_else(|| "issue vanished".into())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_pull(
+        &self,
+        project_id: i64,
+        number: i64,
+        title: &str,
+        body: &str,
+        state: &str,
+        source_branch: &str,
+        target_branch: &str,
+        author_id: i64,
+        merge_strategy: &str,
+    ) -> Result<PullRequest, String> {
+        self.conn.execute(
+            "INSERT INTO pull_requests(project_id,number,title,body,state,source_branch,target_branch,author_id,merge_strategy) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![project_id, number, title, body, state, source_branch, target_branch, author_id, merge_strategy],
+        ).map_err(|e| e.to_string())?;
+        self.bump_counter(project_id, number)?;
+        self.pull_by_number(project_id, number)?
+            .ok_or_else(|| "pull vanished".into())
+    }
+    fn bump_counter(&self, project_id: i64, at_least: i64) -> Result<(), String> {
+        self.conn.execute(
+            "INSERT INTO entity_counters(project_id,next_number) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET next_number=MAX(next_number,?2)",
+            params![project_id, at_least],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
