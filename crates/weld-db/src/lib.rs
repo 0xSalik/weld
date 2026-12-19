@@ -9,6 +9,7 @@ pub const MIGRATION_0003: &str = include_str!("../migrations/0003_issues.sql");
 pub const MIGRATION_0004: &str = include_str!("../migrations/0004_builds.sql");
 pub const MIGRATION_0005: &str = include_str!("../migrations/0005_packages.sql");
 pub const MIGRATION_0006: &str = include_str!("../migrations/0006_workspaces.sql");
+pub const MIGRATION_0007: &str = include_str!("../migrations/0007_ai.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -70,6 +71,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0006)
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0007)
             .map_err(|e| e.to_string())
     }
 
@@ -1090,6 +1094,40 @@ impl Db {
     pub fn delete_workspace(&self, id: i64) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM workspaces WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AiSettings {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl Db {
+    pub fn ai_settings(&self) -> Result<AiSettings, String> {
+        self.conn
+            .query_row(
+                "SELECT base_url,api_key,model FROM ai_settings WHERE id=1",
+                [],
+                |r| {
+                    Ok(AiSettings {
+                        base_url: r.get(0)?,
+                        api_key: r.get(1)?,
+                        model: r.get(2)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())
+    }
+    pub fn set_ai_settings(&self, s: &AiSettings) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO ai_settings(id,base_url,api_key,model) VALUES(1,?1,?2,?3) ON CONFLICT(id) DO UPDATE SET base_url=?1,api_key=?2,model=?3",
+                params![s.base_url, s.api_key, s.model],
+            )
             .map_err(|e| e.to_string())?;
         Ok(())
     }

@@ -1490,6 +1490,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "weld-auth",
  "weld-ci",
  "weld-db",
@@ -1546,6 +1547,14 @@ name = "weld-search"
 version = "0.1.0"
 dependencies = [
  "weld-git",
+]
+
+[[package]]
+name = "weld-tod"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

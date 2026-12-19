@@ -25,3 +25,4 @@ weld-ci = { path = "../weld-ci" }
 weld-search = { path = "../weld-search" }
 sha2 = "0.10"
 futures-util = "0.3"
+ureq = { version = "2", features = ["json"] }

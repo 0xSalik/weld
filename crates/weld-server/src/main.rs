@@ -3011,6 +3011,414 @@ async fn workspace_terminal_ws(
     .into_response()
 }
 
+// ---- AI, MCP, REST API (P9) ----
+
+fn ai_tool_definitions() -> serde_json::Value {
+    serde_json::json!([
+        {"type":"function","function":{"name":"list_issues","description":"List issues, optionally filtered by project path","parameters":{"type":"object","properties":{"project":{"type":"string"}}}}},
+        {"type":"function","function":{"name":"create_issue","description":"Create an issue in a project","parameters":{"type":"object","properties":{"project":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"}},"required":["project","title"]}}},
+        {"type":"function","function":{"name":"list_pull_requests","description":"List pull requests","parameters":{"type":"object","properties":{"project":{"type":"string"}}}}},
+        {"type":"function","function":{"name":"list_projects","description":"List projects","parameters":{"type":"object","properties":{}}}},
+        {"type":"function","function":{"name":"list_builds","description":"List recent builds","parameters":{"type":"object","properties":{"project":{"type":"string"}}}}}
+    ])
+}
+
+fn execute_ai_tool(s: &AppState, user_id: i64, name: &str, args: &serde_json::Value) -> String {
+    let db = s.db.lock().unwrap();
+    let project_id = args
+        .get("project")
+        .and_then(|v| v.as_str())
+        .and_then(|p| db.project_by_path(p).ok().flatten())
+        .map(|p| p.id);
+    let result: serde_json::Value = match name {
+        "list_issues" => {
+            let issues = db.list_issues(project_id).unwrap_or_default();
+            serde_json::json!(issues
+                .iter()
+                .map(
+                    |i| serde_json::json!({"number": i.number, "title": i.title, "state": i.state})
+                )
+                .collect::<Vec<_>>())
+        }
+        "create_issue" => {
+            let (Some(pid), Some(title)) = (project_id, args.get("title").and_then(|v| v.as_str()))
+            else {
+                return "{\"error\":\"project and title required\"}".to_string();
+            };
+            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            match db.create_issue(pid, title, body, "", user_id) {
+                Ok(i) => {
+                    serde_json::json!({"number": i.number, "title": i.title, "state": i.state})
+                }
+                Err(e) => serde_json::json!({"error": e}),
+            }
+        }
+        "list_pull_requests" => {
+            let pulls = db.list_pulls(project_id).unwrap_or_default();
+            serde_json::json!(pulls
+                .iter()
+                .map(
+                    |p| serde_json::json!({"number": p.number, "title": p.title, "state": p.state})
+                )
+                .collect::<Vec<_>>())
+        }
+        "list_projects" => {
+            let projects = db.list_projects().unwrap_or_default();
+            serde_json::json!(projects
+                .iter()
+                .map(|p| serde_json::json!({"path": p.path, "description": p.description}))
+                .collect::<Vec<_>>())
+        }
+        "list_builds" => {
+            let builds = db.list_builds(project_id, None).unwrap_or_default();
+            serde_json::json!(builds.iter().map(|b| serde_json::json!({"number": b.number, "job": b.job_name, "status": b.status})).collect::<Vec<_>>())
+        }
+        _ => serde_json::json!({"error": format!("unknown tool {name}")}),
+    };
+    result.to_string()
+}
+
+fn ai_chat_blocking(
+    settings: weld_db::AiSettings,
+    user_id: i64,
+    state: AppState,
+    message: String,
+) -> Result<String, String> {
+    if settings.base_url.trim().is_empty()
+        || settings.api_key.trim().is_empty()
+        || settings.model.trim().is_empty()
+    {
+        return Err(
+            "AI is not configured yet: set base URL, API key and model on the AI page.".to_string(),
+        );
+    }
+    let base = settings.base_url.trim_end_matches('/');
+    let url = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    };
+    let mut messages = vec![
+        serde_json::json!({"role":"system","content":"You are the Weld assistant. Use tools to inspect/modify the platform when asked."}),
+        serde_json::json!({"role":"user","content":message}),
+    ];
+    for _ in 0..3 {
+        let payload = serde_json::json!({
+            "model": settings.model,
+            "messages": messages,
+            "tools": ai_tool_definitions(),
+        });
+        let resp: serde_json::Value = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {}", settings.api_key))
+            .send_json(payload)
+            .map_err(|e| format!("AI request failed: {e}"))?
+            .into_json()
+            .map_err(|e| format!("AI response parse failed: {e}"))?;
+        let msg = resp["choices"][0]["message"].clone();
+        let tool_calls = msg
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if tool_calls.is_empty() {
+            return Ok(msg["content"].as_str().unwrap_or_default().to_string());
+        }
+        messages.push(msg.clone());
+        for tc in &tool_calls {
+            let id = tc["id"].as_str().unwrap_or_default().to_string();
+            let fname = tc["function"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let args_text = tc["function"]["arguments"].as_str().unwrap_or("{}");
+            let args: serde_json::Value =
+                serde_json::from_str(args_text).unwrap_or(serde_json::json!({}));
+            let output = execute_ai_tool(&state, user_id, &fname, &args);
+            messages.push(serde_json::json!({"role":"tool","tool_call_id":id,"content":output}));
+        }
+    }
+    Err("AI tool loop exceeded 3 iterations (empty-response retry budget)".to_string())
+}
+
+async fn ai_page(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let user = current_user(&s, &headers);
+    let settings = {
+        let db = s.db.lock().unwrap();
+        db.ai_settings().unwrap_or_default()
+    };
+    let body = format!(
+        "<div class='card'><h1>AI assistant</h1>\
+<form method='post' action='/~ai/chat'><div class='row'><textarea name='message' rows='3' placeholder='Ask about projects, issues, builds…' required></textarea></div><button>Ask</button></form>\
+<h2>Model settings</h2><form method='post' action='/~ai/settings'>\
+<div class='row'><label>Base URL (OpenAI-compatible)</label><input name='base_url' value='{}'></div>\
+<div class='row'><label>API key</label><input name='api_key' value='{}'></div>\
+<div class='row'><label>Model</label><input name='model' value='{}'></div>\
+<button>Save settings</button></form>\
+<p class='muted'>MCP endpoint: <code>POST /mcp</code> (tools/list, tools/call). The tod CLI and MCP share the tool implementations.</p></div>",
+        weld_web::esc(&settings.base_url),
+        weld_web::esc(&settings.api_key),
+        weld_web::esc(&settings.model)
+    );
+    Html(weld_web::page(
+        "AI",
+        user.as_ref().map(|u| u.name.as_str()),
+        &body,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AiSettingsForm {
+    base_url: String,
+    api_key: String,
+    model: String,
+}
+
+async fn ai_settings_save(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<AiSettingsForm>,
+) -> Response {
+    if current_user(&s, &headers).is_none() {
+        return Redirect::to("/login").into_response();
+    }
+    let settings = weld_db::AiSettings {
+        base_url: f.base_url.trim().to_string(),
+        api_key: f.api_key.trim().to_string(),
+        model: f.model.trim().to_string(),
+    };
+    let _ = s.db.lock().unwrap().set_ai_settings(&settings);
+    Redirect::to("/~ai").into_response()
+}
+
+#[derive(Deserialize)]
+struct AiChatForm {
+    message: String,
+}
+
+async fn ai_chat(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<AiChatForm>,
+) -> Response {
+    let user = match current_user(&s, &headers) {
+        Some(u) => u,
+        None => return Redirect::to("/login").into_response(),
+    };
+    let settings = {
+        let db = s.db.lock().unwrap();
+        db.ai_settings().unwrap_or_default()
+    };
+    let state2 = s.clone();
+    let message = f.message.clone();
+    let user_id = user.id;
+    let result =
+        tokio::task::spawn_blocking(move || ai_chat_blocking(settings, user_id, state2, message))
+            .await;
+    let (answer, is_err) = match result {
+        Ok(Ok(text)) => (text, false),
+        Ok(Err(e)) => (e, true),
+        Err(e) => (format!("AI worker failed: {e}"), true),
+    };
+    let body = format!(
+        "<div class='card'><h1>AI assistant</h1><p>{}</p><pre>{}</pre><p><a href='/~ai'>Back</a></p></div>",
+        if is_err { "AI unavailable" } else { "Answer" },
+        weld_web::esc(&answer)
+    );
+    Html(weld_web::page("AI", Some(&user.name), &body)).into_response()
+}
+
+async fn mcp_handler(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<serde_json::Value>,
+) -> Response {
+    let user = current_user(&s, &headers).or_else(|| basic_auth_user(&s, &headers));
+    let Some(user) = user else {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    };
+    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let result: serde_json::Value = match method {
+        "initialize" => {
+            serde_json::json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"weld","version":"0.1.0"}})
+        }
+        "ping" => serde_json::json!({}),
+        "tools/list" => serde_json::json!({"tools": mcp_tool_list()}),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(serde_json::json!({}));
+            let name = params["name"].as_str().unwrap_or_default();
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or(serde_json::json!({}));
+            let output = execute_ai_tool(&s, user.id, name, &args);
+            serde_json::json!({"content":[{"type":"text","text":output}]})
+        }
+        _ => serde_json::json!({"error": format!("unknown method {method}")}),
+    };
+    axum::Json(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+fn mcp_tool_list() -> serde_json::Value {
+    let defs = ai_tool_definitions();
+    let arr = defs.as_array().cloned().unwrap_or_default();
+    serde_json::Value::Array(
+        arr.iter()
+            .map(|d| {
+                let f = &d["function"];
+                serde_json::json!({"name": f["name"], "description": f["description"], "inputSchema": f["parameters"]})
+            })
+            .collect(),
+    )
+}
+
+// REST JSON API (used by tod and third-party clients)
+
+fn api_auth(s: &AppState, headers: &HeaderMap) -> Option<weld_db::User> {
+    current_user(s, headers).or_else(|| basic_auth_user(s, headers))
+}
+
+async fn api_projects(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if api_auth(&s, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let projects = {
+        let db = s.db.lock().unwrap();
+        db.list_projects().unwrap_or_default()
+    };
+    axum::Json(serde_json::json!(projects
+        .iter()
+        .map(|p| serde_json::json!({"id": p.id, "path": p.path, "description": p.description}))
+        .collect::<Vec<_>>()))
+    .into_response()
+}
+
+async fn api_issues(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(qp): Query<PackParam>,
+) -> Response {
+    if api_auth(&s, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let project_id = match &qp.name {
+        Some(n) => {
+            let db = s.db.lock().unwrap();
+            db.project_by_path(n).ok().flatten().map(|p| p.id)
+        }
+        None => None,
+    };
+    let issues = {
+        let db = s.db.lock().unwrap();
+        db.list_issues(project_id).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!(issues.iter().map(|i| serde_json::json!({"project_id": i.project_id, "number": i.number, "title": i.title, "state": i.state, "labels": i.labels})).collect::<Vec<_>>())).into_response()
+}
+
+#[derive(Deserialize)]
+struct ApiIssueCreate {
+    project: String,
+    title: String,
+    body: Option<String>,
+    labels: Option<String>,
+}
+
+async fn api_issue_create(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<ApiIssueCreate>,
+) -> Response {
+    let Some(user) = api_auth(&s, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    };
+    let p = match lookup_project(&s, &f.project) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
+    };
+    let created = {
+        let db = s.db.lock().unwrap();
+        db.create_issue(
+            p.id,
+            &f.title,
+            f.body.as_deref().unwrap_or(""),
+            f.labels.as_deref().unwrap_or(""),
+            user.id,
+        )
+    };
+    match created {
+        Ok(i) => {
+            axum::Json(serde_json::json!({"number": i.number, "title": i.title, "state": i.state}))
+                .into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn api_pulls(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if api_auth(&s, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let pulls = {
+        let db = s.db.lock().unwrap();
+        db.list_pulls(None).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!(pulls.iter().map(|p| serde_json::json!({"project_id": p.project_id, "number": p.number, "title": p.title, "state": p.state})).collect::<Vec<_>>())).into_response()
+}
+
+async fn api_builds(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if api_auth(&s, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let builds = {
+        let db = s.db.lock().unwrap();
+        db.list_builds(None, None).unwrap_or_default()
+    };
+    axum::Json(serde_json::json!(builds.iter().map(|b| serde_json::json!({"id": b.id, "number": b.number, "job": b.job_name, "status": b.status, "executor": b.executor})).collect::<Vec<_>>())).into_response()
+}
+
+#[derive(Deserialize)]
+struct ApiBuildRun {
+    project: String,
+    job_name: String,
+    branch: Option<String>,
+    executor: Option<String>,
+}
+
+async fn api_build_run(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<ApiBuildRun>,
+) -> Response {
+    if api_auth(&s, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let p = match lookup_project(&s, &f.project) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
+    };
+    let branch = f.branch.clone().unwrap_or_else(|| "main".into());
+    let executor = f.executor.clone().unwrap_or_else(|| "server-shell".into());
+    let bare = weld_git::bare_path(&s.data_dir, p.id);
+    let oid = weld_git::head_oid(&bare);
+    let created = {
+        let db = s.db.lock().unwrap();
+        db.create_build(p.id, &f.job_name, &branch, &oid, &executor)
+    };
+    match created {
+        Ok(b) => {
+            if executor != "agent" {
+                spawn_server_build(s.clone(), b.clone());
+            }
+            axum::Json(
+                serde_json::json!({"build_id": b.id, "number": b.number, "status": b.status}),
+            )
+            .into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -3471,6 +3879,15 @@ fn router(state: AppState) -> Router {
         .route("/agent/claim", post(agent_claim))
         .route("/agent/builds/{id}/archive", get(agent_archive))
         .route("/agent/builds/{id}/log", post(agent_submit_log))
+        .route("/~ai", get(ai_page))
+        .route("/~ai/settings", post(ai_settings_save))
+        .route("/~ai/chat", post(ai_chat))
+        .route("/mcp", post(mcp_handler))
+        .route("/api/projects", get(api_projects))
+        .route("/api/issues", get(api_issues).post(api_issue_create))
+        .route("/api/pulls", get(api_pulls))
+        .route("/api/builds", get(api_builds))
+        .route("/api/builds/run", post(api_build_run))
         .route("/~code-search/text", get(code_search_text))
         .route("/~code-search/files", get(code_search_files))
         .route("/~code-search/symbols", get(code_search_symbols))

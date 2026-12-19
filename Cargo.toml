@@ -9,6 +9,7 @@ members = [
     "crates/weld-ci",
     "crates/weld-search",
     "crates/weld-agent",
+    "crates/weld-tod",
     "crates/weld-server",
 ]
 
