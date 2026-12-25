@@ -8101,31 +8101,6 @@ async fn imap_loop(state: AppState) {
     }
 }
 
-#[cfg(test)]
-mod imap_tests {
-    use super::*;
-
-    #[test]
-    fn plus_addressing_routing() {
-        assert_eq!(
-            imap_route_project("Help Desk <servicedesk+team/support@x.io>"),
-            Some("team/support".to_string())
-        );
-        assert_eq!(imap_route_project("someone@x.io"), None);
-    }
-
-    #[test]
-    fn mail_parsing_qp_and_multipart() {
-        let raw = "From: Customer <c@x.io>\r\nTo: servicedesk+demo@localhost\r\nSubject: Cant log in\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello=20Weld=21\r\nSecond line\r\n";
-        let m = parse_mail(raw);
-        assert_eq!(m.subject, "Cant log in");
-        assert!(m.body.contains("Hello Weld!"), "body={}", m.body);
-        let mp = "From: a@b.c\r\nTo: servicedesk+demo@localhost\r\nSubject: MP\r\nContent-Type: multipart/alternative; boundary=BB\r\n\r\n--BB\r\nContent-Type: text/plain\r\n\r\nplain body\r\n--BB--\r\n";
-        let m2 = parse_mail(mp);
-        assert_eq!(m2.body.trim(), "plain body");
-    }
-}
-
 // ---- RubyGems (Marshal encoder + registry endpoints) ----
 
 #[derive(Clone)]
@@ -13148,4 +13123,29 @@ async fn main() {
     axum::serve(listener, app)
         .await
         .unwrap_or_else(|e| panic!("server: {e}"));
+}
+
+#[cfg(test)]
+mod imap_tests {
+    use super::*;
+
+    #[test]
+    fn plus_addressing_routing() {
+        assert_eq!(
+            imap_route_project("Help Desk <servicedesk+team/support@x.io>"),
+            Some("team/support".to_string())
+        );
+        assert_eq!(imap_route_project("someone@x.io"), None);
+    }
+
+    #[test]
+    fn mail_parsing_qp_and_multipart() {
+        let raw = "From: Customer <c@x.io>\r\nTo: servicedesk+demo@localhost\r\nSubject: Cant log in\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello=20Weld=21\r\nSecond line\r\n";
+        let m = parse_mail(raw);
+        assert_eq!(m.subject, "Cant log in");
+        assert!(m.body.contains("Hello Weld!"), "body={}", m.body);
+        let mp = "From: a@b.c\r\nTo: servicedesk+demo@localhost\r\nSubject: MP\r\nContent-Type: multipart/alternative; boundary=BB\r\n\r\n--BB\r\nContent-Type: text/plain\r\n\r\nplain body\r\n--BB--\r\n";
+        let m2 = parse_mail(mp);
+        assert_eq!(m2.body.trim(), "plain body");
+    }
 }
