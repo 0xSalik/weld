@@ -6,6 +6,18 @@ export interface User {
 	totp_enabled: boolean;
 }
 
+export interface SiteSettings {
+	site_name: string;
+	allow_signups: boolean;
+	password_min_length: number;
+	password_require_upper: boolean;
+	password_require_lower: boolean;
+	password_require_digit: boolean;
+	password_require_special: boolean;
+	has_custom_logo: boolean;
+	logo_updated_at: string;
+}
+
 export async function req<T>(path: string, init?: RequestInit): Promise<T> {
 	const res = await fetch(path, {
 		credentials: 'same-origin',

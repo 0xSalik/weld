@@ -9,8 +9,8 @@
 	import ThemeToggle from '$lib/components/ThemeToggle.svelte';
 	import Toaster from '$lib/components/Toaster.svelte';
 	import TopBar from '$lib/components/TopBar.svelte';
-	import { me } from '$lib/api';
-	import { currentUser, readFlash } from '$lib/stores';
+	import { api, me, type SiteSettings } from '$lib/api';
+	import { currentUser, readFlash, siteSettings } from '$lib/stores';
 	import { X } from 'lucide-svelte';
 
 	let { children } = $props();
@@ -25,7 +25,23 @@
 	onMount(async () => {
 		readFlash();
 		collapsed = document.cookie.includes('weld_sidebar=collapsed');
-		const u = await me();
+		const [u, st] = await Promise.all([
+			me(),
+			api.get<SiteSettings>('/api/settings').catch(() => null)
+		]);
+		if (st) {
+			siteSettings.set(st);
+			if (st.site_name) document.title = st.site_name;
+			if (st.has_custom_logo) {
+				let link = document.querySelector<HTMLLinkElement>("link[rel='icon']");
+				if (!link) {
+					link = document.createElement('link');
+					link.rel = 'icon';
+					document.head.appendChild(link);
+				}
+				link.href = `/api/settings/logo?v=${encodeURIComponent(st.logo_updated_at ?? '')}`;
+			}
+		}
 		currentUser.set(u);
 		checked = true;
 		if (!u && !isPublic) {

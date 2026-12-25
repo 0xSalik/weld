@@ -1,0 +1,15 @@
+.git
+target
+target-linux
+target-linux-x64
+data
+ui/node_modules
+ui/build
+ui/.svelte-kit
+oldbackup
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.tar.gz

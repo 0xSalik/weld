@@ -13,9 +13,11 @@
 		Bot,
 		Network,
 		ShieldCheck,
-		ScrollText
+		ScrollText,
+		SlidersHorizontal
 	} from 'lucide-svelte';
 	import Logo from './Logo.svelte';
+	import { siteSettings } from '$lib/stores';
 	import { cn } from '$lib/utils';
 
 	let { collapsed = false, user }: { collapsed?: boolean; user: { is_admin: boolean } | null } = $props();
@@ -45,6 +47,7 @@
 	];
 
 	const adminItems = [
+		{ href: '/admin/settings', label: 'Settings', icon: SlidersHorizontal, match: (p: string) => p.startsWith('/admin/settings') },
 		{ href: '/admin/users', label: 'Users & Groups', icon: ShieldCheck, match: (p: string) => p.startsWith('/admin/users') },
 		{ href: '/admin/audit', label: 'Audit Log', icon: ScrollText, match: (p: string) => p.startsWith('/admin/audit') },
 		{ href: '/cluster', label: 'Cluster', icon: Network, match: (p: string) => p.startsWith('/cluster') }
@@ -110,6 +113,6 @@
 		{/if}
 	</nav>
 	<div class="border-t px-4 py-3 text-xs text-muted-foreground">
-		{#if !collapsed}<span>Weld 0.1.0</span>{/if}
+		{#if !collapsed}<span>{$siteSettings?.site_name || 'Weld'} 0.1.0</span>{/if}
 	</div>
 </div>

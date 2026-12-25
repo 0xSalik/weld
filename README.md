@@ -266,6 +266,19 @@ All configuration is environment-driven; dynamic settings live in the DB.
 | `WELD_SHOW_RESET_LINKS` | `0` | Dev-only: show reset links in the UI |
 | `WELD_CLONE_HOST` | `127.0.0.1` | Hostname pods use to clone repos (e.g. `host.docker.internal` for kind) |
 
+Instance settings managed by admins in the UI at `/admin/settings`
+(OneDev-style Administration → Settings): branding (site name and a custom
+logo upload — SVG/PNG/JPEG/GIF/WebP up to 2 MB, resettable to the built-in
+default), registration (allow/forbid self sign-up, allowed email-domain
+pattern, default group for new users), password policy (minimum length and
+upper/lower/digit/special requirements, enforced on sign-up and password
+reset), session timeout in minutes (`0` = never expires), and SMTP
+settings for password-reset mail (when a host is set there it overrides the
+`WELD_SMTP_*` env vars; the password is stored encrypted and never returned
+by the API). The same page shows server information (version, users,
+projects, storage, git version, SSH host-key fingerprint) and offers a
+database backup download (`GET /api/admin/backup`, SQLite snapshot).
+
 CLI: `weld [--data-dir DIR] [--port N]`, subcommands `check` and
 `import <old-site-projects-dir>` (imports bare repositories from a previous
 installation's data tree; database contents are not migrated).

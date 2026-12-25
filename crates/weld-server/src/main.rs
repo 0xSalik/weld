@@ -182,24 +182,40 @@ struct LoginForm {
 async fn signup_form(State(s): State<AppState>, headers: HeaderMap) -> Html<String> {
     let user = current_user(&s, &headers);
     let _ = user;
+    if !signups_open(&s) {
+        return Html(weld_web::page_auth(
+            "Sign up",
+            "<div class='card auth-card'><h1>Sign up</h1><p>Signups are disabled on this instance. Contact an administrator for an account.</p><p><a href='/login'>Sign in</a></p></div>",
+        ));
+    }
+    let min_len = {
+        let db = s.db.lock().unwrap();
+        db.site_settings()
+            .map(|st| st.password_min_length.max(1))
+            .unwrap_or(8)
+    };
     Html(weld_web::page_auth(
         "Sign up",
-        "<div class='card auth-card'><h1>Sign up</h1><form method='post' action='/signup'>\
+        &format!(
+            "<div class='card auth-card'><h1>Sign up</h1><form method='post' action='/signup'>\
 <div class='row'><label>Name</label><input name='name' required></div>\
 <div class='row'><label>Email</label><input name='email' type='email' required></div>\
-<div class='row'><label>Password</label><input name='password' type='password' required minlength='8'></div>\
-<button>Sign up</button></form></div>",
+<div class='row'><label>Password</label><input name='password' type='password' required minlength='{min_len}'></div>\
+<button>Sign up</button></form></div>"
+        ),
     ))
 }
 
 async fn signup(State(s): State<AppState>, headers: HeaderMap, Form(f): Form<Creds>) -> Response {
-    if f.password.len() < 8 || f.name.trim().is_empty() || !f.email.contains('@') {
-        return err_page(
-            &s,
-            &headers,
-            "Invalid name/email, or password shorter than 8 characters.",
-        )
-        .into_response();
+    if f.name.trim().is_empty() || !f.email.contains('@') {
+        return err_page(&s, &headers, "Invalid name/email.").into_response();
+    }
+    let settings = match signup_gate(&s, &f.email) {
+        Ok(st) => st,
+        Err((_, msg)) => return err_page(&s, &headers, &msg).into_response(),
+    };
+    if let Some(e) = password_policy_error(&settings, &f.password) {
+        return err_page(&s, &headers, &e).into_response();
     }
     let hash = match weld_auth::hash_password(&f.password) {
         Ok(h) => h,
@@ -209,7 +225,10 @@ async fn signup(State(s): State<AppState>, headers: HeaderMap, Form(f): Form<Cre
     let created = {
         let db = s.db.lock().unwrap();
         match db.create_user(f.name.trim(), f.email.trim(), &hash) {
-            Ok(u) => db.create_session(&token, u.id).map(|_| u),
+            Ok(u) => {
+                let _ = db.add_user_to_group_by_name(&settings.default_group, u.id);
+                db.create_session(&token, u.id).map(|_| u)
+            }
             Err(e) => Err(e),
         }
     };
@@ -6466,30 +6485,69 @@ fn smtp_cmd(
     smtp_read_line(reader)
 }
 
+#[derive(Clone)]
+struct SmtpConfig {
+    host: String,
+    port: u16,
+    user: String,
+    pass: String,
+    from: String,
+}
+
+/// SMTP config resolution: DB admin settings win when a host is set there,
+/// otherwise fall back to the WELD_SMTP_* environment variables.
+fn smtp_config_from(st: &weld_db::SiteSettings) -> SmtpConfig {
+    if !st.smtp_host.trim().is_empty() {
+        return SmtpConfig {
+            host: st.smtp_host.trim().to_string(),
+            port: u16::try_from(st.smtp_port.clamp(1, 65535)).unwrap_or(587),
+            user: st.smtp_user.clone(),
+            pass: decrypt_secret(&st.smtp_pass_enc).unwrap_or_default(),
+            from: if st.smtp_from.trim().is_empty() {
+                "weld@localhost".to_string()
+            } else {
+                st.smtp_from.trim().to_string()
+            },
+        };
+    }
+    SmtpConfig {
+        host: std::env::var("WELD_SMTP_HOST").unwrap_or_default(),
+        port: std::env::var("WELD_SMTP_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(587),
+        user: std::env::var("WELD_SMTP_USER").unwrap_or_default(),
+        pass: std::env::var("WELD_SMTP_PASS").unwrap_or_default(),
+        from: std::env::var("WELD_SMTP_FROM").unwrap_or_else(|_| "weld@localhost".to_string()),
+    }
+}
+
 /// Minimal blocking SMTP sender (plain, optional AUTH LOGIN). Used for
-/// password-reset mail when WELD_SMTP_HOST is configured.
-fn smtp_send(to: &str, subject: &str, body_text: &str) -> Result<(), String> {
-    let host = std::env::var("WELD_SMTP_HOST").unwrap_or_default();
+/// password-reset mail when SMTP is configured (admin settings or env).
+fn smtp_send(cfg: &SmtpConfig, to: &str, subject: &str, body_text: &str) -> Result<(), String> {
+    let host = cfg.host.as_str();
     if host.is_empty() {
         return Err("smtp not configured".into());
     }
-    let port: u16 = std::env::var("WELD_SMTP_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(587);
-    let from = std::env::var("WELD_SMTP_FROM").unwrap_or_else(|_| "weld@localhost".to_string());
-    let mut stream =
-        std::net::TcpStream::connect((host.as_str(), port)).map_err(|e| e.to_string())?;
+    let port = cfg.port;
+    let from = cfg.from.as_str();
+    let mut stream = std::net::TcpStream::connect((host, port)).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let _ = smtp_read_line(&mut reader)?;
     smtp_cmd(&mut stream, &mut reader, "EHLO weld")?;
-    let user = std::env::var("WELD_SMTP_USER").unwrap_or_default();
-    if !user.is_empty() {
-        let pass = std::env::var("WELD_SMTP_PASS").unwrap_or_default();
+    if !cfg.user.is_empty() {
         smtp_cmd(&mut stream, &mut reader, "AUTH LOGIN")?;
-        smtp_cmd(&mut stream, &mut reader, &b64_encode_std(user.as_bytes()))?;
-        smtp_cmd(&mut stream, &mut reader, &b64_encode_std(pass.as_bytes()))?;
+        smtp_cmd(
+            &mut stream,
+            &mut reader,
+            &b64_encode_std(cfg.user.as_bytes()),
+        )?;
+        smtp_cmd(
+            &mut stream,
+            &mut reader,
+            &b64_encode_std(cfg.pass.as_bytes()),
+        )?;
     }
     smtp_cmd(&mut stream, &mut reader, &format!("MAIL FROM:<{from}>"))?;
     smtp_cmd(&mut stream, &mut reader, &format!("RCPT TO:<{to}>"))?;
@@ -6529,15 +6587,22 @@ async fn reset_request(
             now + 3600,
         );
         let link = format!("/~password-reset?token={plain}");
-        if std::env::var("WELD_SMTP_HOST")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-        {
+        let settings = {
+            let db = s.db.lock().unwrap();
+            db.site_settings().unwrap_or_default()
+        };
+        let cfg = smtp_config_from(&settings);
+        if !cfg.host.is_empty() {
             let to = f.email.trim().to_string();
-            let body = format!("Reset your Weld password (link valid 1 hour):\n\n{link}\n");
+            let site = if settings.site_name.trim().is_empty() {
+                "Weld".to_string()
+            } else {
+                settings.site_name.trim().to_string()
+            };
+            let body = format!("Reset your {site} password (link valid 1 hour):\n\n{link}\n");
+            let subject = format!("{site} password reset");
             let _ =
-                tokio::task::spawn_blocking(move || smtp_send(&to, "Weld password reset", &body))
-                    .await;
+                tokio::task::spawn_blocking(move || smtp_send(&cfg, &to, &subject, &body)).await;
         } else if std::env::var("WELD_SHOW_RESET_LINKS")
             .map(|v| v == "1")
             .unwrap_or(false)
@@ -6562,14 +6627,20 @@ struct TokenParam {
     token: Option<String>,
 }
 
-async fn reset_form(Query(qp): Query<TokenParam>) -> Html<String> {
+async fn reset_form(State(s): State<AppState>, Query(qp): Query<TokenParam>) -> Html<String> {
     let token = qp.token.clone().unwrap_or_default();
+    let min_len = {
+        let db = s.db.lock().unwrap();
+        db.site_settings()
+            .map(|st| st.password_min_length.max(1))
+            .unwrap_or(8)
+    };
     Html(weld_web::page_auth(
         "Reset password",
         &format!(
             "<div class='card auth-card'><h1>Reset password</h1><form method='post' action='/~password-reset/consume'>\
 <input type='hidden' name='token' value='{}'>\
-<div class='row'><label>New password (min 8 chars)</label><input name='new_password' type='password' required minlength='8'></div>\
+<div class='row'><label>New password (min {min_len} chars)</label><input name='new_password' type='password' required minlength='{min_len}'></div>\
 <button>Set new password</button></form></div>",
             weld_web::esc(&token)
         ),
@@ -6587,8 +6658,12 @@ async fn reset_consume(
     headers: HeaderMap,
     Form(f): Form<ResetConsumeForm>,
 ) -> Response {
-    if f.new_password.len() < 8 {
-        return err_page(&s, &headers, "Password must be at least 8 characters.").into_response();
+    let settings = {
+        let db = s.db.lock().unwrap();
+        db.site_settings().unwrap_or_default()
+    };
+    if let Some(e) = password_policy_error(&settings, &f.new_password) {
+        return err_page(&s, &headers, &e).into_response();
     }
     let hash = sha256_hex(f.token.trim().as_bytes());
     let uid = {
@@ -8829,16 +8904,108 @@ struct AuthForm {
     password: String,
 }
 
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark): (Option<usize>, usize) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn email_domain_allowed(pattern: &str, email: &str) -> bool {
+    let pat = pattern.trim().to_lowercase();
+    if pat.is_empty() || pat == "*" {
+        return true;
+    }
+    let dom = email.rsplit('@').next().unwrap_or("").trim().to_lowercase();
+    if let Some(base) = pat.strip_prefix("*.") {
+        return dom == base || dom.ends_with(&format!(".{base}"));
+    }
+    wildcard_match(&pat, &dom)
+}
+
+fn password_policy_error(st: &weld_db::SiteSettings, pw: &str) -> Option<String> {
+    let min = st.password_min_length.max(1);
+    if (pw.chars().count() as i64) < min {
+        return Some(format!("Password must be at least {min} characters"));
+    }
+    if st.password_require_upper && !pw.chars().any(|c| c.is_ascii_uppercase()) {
+        return Some("Password must contain an uppercase letter".to_string());
+    }
+    if st.password_require_lower && !pw.chars().any(|c| c.is_ascii_lowercase()) {
+        return Some("Password must contain a lowercase letter".to_string());
+    }
+    if st.password_require_digit && !pw.chars().any(|c| c.is_ascii_digit()) {
+        return Some("Password must contain a digit".to_string());
+    }
+    if st.password_require_special && !pw.chars().any(|c| !c.is_alphanumeric()) {
+        return Some("Password must contain a special character".to_string());
+    }
+    None
+}
+
+fn signups_open(s: &AppState) -> bool {
+    let db = s.db.lock().unwrap();
+    db.user_count() == 0
+        || db
+            .site_settings()
+            .map(|st| st.allow_signups)
+            .unwrap_or(true)
+}
+
+fn signup_gate(s: &AppState, email: &str) -> Result<weld_db::SiteSettings, (StatusCode, String)> {
+    let (st, count) = {
+        let db = s.db.lock().unwrap();
+        (db.site_settings().unwrap_or_default(), db.user_count())
+    };
+    if count > 0 && !st.allow_signups {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Signups are disabled on this instance".to_string(),
+        ));
+    }
+    if !email_domain_allowed(&st.allowed_email_domain, email) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "This email domain is not allowed to sign up".to_string(),
+        ));
+    }
+    Ok(st)
+}
+
 async fn api_auth_signup(
     State(s): State<AppState>,
     axum::Json(f): axum::Json<AuthForm>,
 ) -> Response {
     let (name, email) = (f.name.unwrap_or_default(), f.email.unwrap_or_default());
-    if f.password.len() < 8 || name.trim().is_empty() || !email.contains('@') {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "name/email invalid or password shorter than 8",
-        );
+    if name.trim().is_empty() || !email.contains('@') {
+        return json_err(StatusCode::BAD_REQUEST, "name/email invalid");
+    }
+    let settings = match signup_gate(&s, &email) {
+        Ok(st) => st,
+        Err((code, msg)) => return json_err(code, &msg),
+    };
+    if let Some(e) = password_policy_error(&settings, &f.password) {
+        return json_err(StatusCode::BAD_REQUEST, &e);
     }
     let hash = match weld_auth::hash_password(&f.password) {
         Ok(h) => h,
@@ -8848,7 +9015,10 @@ async fn api_auth_signup(
     let created = {
         let db = s.db.lock().unwrap();
         match db.create_user(name.trim(), email.trim(), &hash) {
-            Ok(u) => db.create_session(&token, u.id).map(|_| u),
+            Ok(u) => {
+                let _ = db.add_user_to_group_by_name(&settings.default_group, u.id);
+                db.create_session(&token, u.id).map(|_| u)
+            }
             Err(e) => Err(e),
         }
     };
@@ -10420,6 +10590,374 @@ async fn api_admin_toggle_admin(
         let _ = s.db.lock().unwrap().set_user_admin(id, !u.is_admin);
     }
     axum::Json(serde_json::json!({"ok": true})).into_response()
+}
+
+fn require_admin_api(s: &AppState, headers: &HeaderMap) -> Option<weld_db::User> {
+    api_auth(s, headers).filter(|u| u.is_admin && !u.disabled)
+}
+
+fn site_name_effective(st: &weld_db::SiteSettings) -> String {
+    if st.site_name.trim().is_empty() {
+        "Weld".to_string()
+    } else {
+        st.site_name.trim().to_string()
+    }
+}
+
+fn public_settings_json(s: &AppState) -> serde_json::Value {
+    let st = {
+        let db = s.db.lock().unwrap();
+        db.site_settings().unwrap_or_default()
+    };
+    serde_json::json!({
+        "site_name": site_name_effective(&st),
+        "allow_signups": signups_open(s),
+        "password_min_length": st.password_min_length.max(1),
+        "password_require_upper": st.password_require_upper,
+        "password_require_lower": st.password_require_lower,
+        "password_require_digit": st.password_require_digit,
+        "password_require_special": st.password_require_special,
+        "has_custom_logo": st.has_custom_logo,
+        "logo_updated_at": st.logo_updated_at,
+    })
+}
+
+async fn api_public_settings(State(s): State<AppState>) -> Response {
+    axum::Json(public_settings_json(&s)).into_response()
+}
+
+async fn api_settings_logo(State(s): State<AppState>) -> Response {
+    let logo = {
+        let db = s.db.lock().unwrap();
+        db.custom_logo().unwrap_or(None)
+    };
+    match logo {
+        Some((bytes, mime)) => {
+            let mut resp = Response::new(Body::from(bytes));
+            let ct = axum::http::HeaderValue::from_str(&mime).unwrap_or_else(|_| {
+                axum::http::HeaderValue::from_static("application/octet-stream")
+            });
+            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("public, max-age=86400"),
+            );
+            resp.headers_mut().insert(
+                "content-security-policy",
+                axum::http::HeaderValue::from_static("sandbox"),
+            );
+            resp.headers_mut().insert(
+                "x-content-type-options",
+                axum::http::HeaderValue::from_static("nosniff"),
+            );
+            resp
+        }
+        None => json_err(StatusCode::NOT_FOUND, "no custom logo configured"),
+    }
+}
+
+fn data_dir_size(path: &std::path::Path) -> u64 {
+    fn walk(p: &std::path::Path) -> u64 {
+        let mut total = 0u64;
+        if let Ok(md) = std::fs::symlink_metadata(p) {
+            if md.is_dir() && !md.file_type().is_symlink() {
+                if let Ok(rd) = std::fs::read_dir(p) {
+                    for e in rd.flatten() {
+                        total += walk(&e.path());
+                    }
+                }
+            } else if md.file_type().is_file() {
+                total += md.len();
+            }
+        }
+        total
+    }
+    walk(path)
+}
+
+fn admin_settings_json(s: &AppState, st: &weld_db::SiteSettings) -> serde_json::Value {
+    let (users, projects) = {
+        let db = s.db.lock().unwrap();
+        (
+            db.user_count(),
+            db.list_projects().map(|v| v.len() as i64).unwrap_or(0),
+        )
+    };
+    let git_version = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let ssh_fp = std::fs::read(s.data_dir.join("ssh_host_key"))
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_default();
+    serde_json::json!({
+        "site_name": st.site_name,
+        "allow_signups": st.allow_signups,
+        "signups_open": signups_open(s),
+        "allowed_email_domain": st.allowed_email_domain,
+        "default_group": st.default_group,
+        "password_min_length": st.password_min_length,
+        "password_require_upper": st.password_require_upper,
+        "password_require_lower": st.password_require_lower,
+        "password_require_digit": st.password_require_digit,
+        "password_require_special": st.password_require_special,
+        "session_timeout_minutes": st.session_timeout_minutes,
+        "has_custom_logo": st.has_custom_logo,
+        "logo_updated_at": st.logo_updated_at,
+        "smtp_host": st.smtp_host,
+        "smtp_port": st.smtp_port,
+        "smtp_user": st.smtp_user,
+        "smtp_pass_set": !st.smtp_pass_enc.is_empty(),
+        "smtp_from": st.smtp_from,
+        "server": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "users": users,
+            "projects": projects,
+            "data_dir": s.data_dir.to_string_lossy(),
+            "storage_bytes": data_dir_size(&s.data_dir),
+            "git_version": git_version,
+            "ssh_host_key_sha256": ssh_fp,
+        },
+    })
+}
+
+async fn api_admin_settings(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if require_admin_api(&s, &headers).is_none() {
+        return json_err(StatusCode::FORBIDDEN, "admin access required");
+    }
+    let st = {
+        let db = s.db.lock().unwrap();
+        db.site_settings().unwrap_or_default()
+    };
+    axum::Json(admin_settings_json(&s, &st)).into_response()
+}
+
+#[derive(Deserialize)]
+struct SiteSettingsJson {
+    site_name: Option<String>,
+    allow_signups: Option<bool>,
+    allowed_email_domain: Option<String>,
+    default_group: Option<String>,
+    password_min_length: Option<i64>,
+    password_require_upper: Option<bool>,
+    password_require_lower: Option<bool>,
+    password_require_digit: Option<bool>,
+    password_require_special: Option<bool>,
+    session_timeout_minutes: Option<i64>,
+    smtp_host: Option<String>,
+    smtp_port: Option<i64>,
+    smtp_user: Option<String>,
+    smtp_pass: Option<String>,
+    smtp_from: Option<String>,
+}
+
+async fn api_admin_settings_save(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(f): axum::Json<SiteSettingsJson>,
+) -> Response {
+    let admin = match require_admin_api(&s, &headers) {
+        Some(u) => u,
+        None => return json_err(StatusCode::FORBIDDEN, "admin access required"),
+    };
+    if let Some(v) = f.password_min_length {
+        if !(4..=256).contains(&v) {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "password_min_length must be between 4 and 256",
+            );
+        }
+    }
+    if let Some(v) = f.session_timeout_minutes {
+        if !(0..=525_600).contains(&v) {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "session_timeout_minutes must be between 0 and 525600",
+            );
+        }
+    }
+    if let Some(v) = f.smtp_port {
+        if !(1..=65535).contains(&v) {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "smtp_port must be between 1 and 65535",
+            );
+        }
+    }
+    let mut st = {
+        let db = s.db.lock().unwrap();
+        db.site_settings().unwrap_or_default()
+    };
+    if let Some(v) = f.site_name {
+        st.site_name = v.trim().to_string();
+    }
+    if let Some(v) = f.allow_signups {
+        st.allow_signups = v;
+    }
+    if let Some(v) = f.allowed_email_domain {
+        st.allowed_email_domain = v.trim().to_string();
+    }
+    if let Some(v) = f.default_group {
+        st.default_group = v.trim().to_string();
+    }
+    if let Some(v) = f.password_min_length {
+        st.password_min_length = v;
+    }
+    if let Some(v) = f.password_require_upper {
+        st.password_require_upper = v;
+    }
+    if let Some(v) = f.password_require_lower {
+        st.password_require_lower = v;
+    }
+    if let Some(v) = f.password_require_digit {
+        st.password_require_digit = v;
+    }
+    if let Some(v) = f.password_require_special {
+        st.password_require_special = v;
+    }
+    if let Some(v) = f.session_timeout_minutes {
+        st.session_timeout_minutes = v;
+    }
+    if let Some(v) = f.smtp_host {
+        st.smtp_host = v.trim().to_string();
+    }
+    if let Some(v) = f.smtp_port {
+        st.smtp_port = v;
+    }
+    if let Some(v) = f.smtp_user {
+        st.smtp_user = v.trim().to_string();
+    }
+    if let Some(v) = f.smtp_pass {
+        if !v.is_empty() {
+            st.smtp_pass_enc = encrypt_secret(&v);
+        }
+    }
+    if let Some(v) = f.smtp_from {
+        st.smtp_from = v.trim().to_string();
+    }
+    {
+        let db = s.db.lock().unwrap();
+        if let Err(e) = db.set_site_settings(&st) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        let _ = db.audit(Some(admin.id), "settings.update", "site_settings");
+    }
+    axum::Json(admin_settings_json(&s, &st)).into_response()
+}
+
+fn detect_image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if data.starts_with(b"\x00\x00\x01\x00") {
+        Some("image/x-icon")
+    } else {
+        let head = String::from_utf8_lossy(&data[..data.len().min(4096)]).to_lowercase();
+        if head.contains("<svg") {
+            Some("image/svg+xml")
+        } else {
+            None
+        }
+    }
+}
+
+async fn api_logo_upload(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let admin = match require_admin_api(&s, &headers) {
+        Some(u) => u,
+        None => return json_err(StatusCode::FORBIDDEN, "admin access required"),
+    };
+    if body.is_empty() || body.len() > 2_000_000 {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "logo must be an image between 1 byte and 2 MB",
+        );
+    }
+    let mime = match detect_image_mime(&body) {
+        Some(m) => m,
+        None => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "unsupported image type (svg, png, jpeg, gif, webp, ico)",
+            )
+        }
+    };
+    {
+        let db = s.db.lock().unwrap();
+        if let Err(e) = db.set_logo(&body, mime) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        let _ = db.audit(
+            Some(admin.id),
+            "settings.logo_update",
+            &format!("{mime} {} bytes", body.len()),
+        );
+    }
+    let st = {
+        let db = s.db.lock().unwrap();
+        db.site_settings().unwrap_or_default()
+    };
+    axum::Json(serde_json::json!({
+        "ok": true,
+        "has_custom_logo": true,
+        "logo_updated_at": st.logo_updated_at,
+        "logo_mime": mime,
+    }))
+    .into_response()
+}
+
+async fn api_logo_delete(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let admin = match require_admin_api(&s, &headers) {
+        Some(u) => u,
+        None => return json_err(StatusCode::FORBIDDEN, "admin access required"),
+    };
+    {
+        let db = s.db.lock().unwrap();
+        if let Err(e) = db.clear_logo() {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        let _ = db.audit(Some(admin.id), "settings.logo_reset", "site_settings");
+    }
+    axum::Json(serde_json::json!({"ok": true, "has_custom_logo": false})).into_response()
+}
+
+async fn api_admin_backup(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let admin = match require_admin_api(&s, &headers) {
+        Some(u) => u,
+        None => return json_err(StatusCode::FORBIDDEN, "admin access required"),
+    };
+    let path = {
+        let db = s.db.lock().unwrap();
+        s.data_dir.join(format!("weld-backup-{}.db", db.now_unix()))
+    };
+    {
+        let db = s.db.lock().unwrap();
+        if let Err(e) = db.backup_to(&path) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        let _ = db.audit(Some(admin.id), "admin.backup", "database");
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let _ = std::fs::remove_file(&path);
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/x-sqlite3"),
+            );
+            resp.headers_mut().insert(
+                header::CONTENT_DISPOSITION,
+                axum::http::HeaderValue::from_static("attachment; filename=\"weld-backup.db\""),
+            );
+            resp
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 async fn api_groups(State(s): State<AppState>, headers: HeaderMap) -> Response {
@@ -12121,6 +12659,17 @@ fn router(state: AppState) -> Router {
         )
         .route("/api/admin/groups", get(api_groups).post(api_group_create))
         .route("/api/admin/groups/{id}/members", post(api_group_add_member))
+        .route("/api/settings", get(api_public_settings))
+        .route("/api/settings/logo", get(api_settings_logo))
+        .route(
+            "/api/admin/settings",
+            get(api_admin_settings).post(api_admin_settings_save),
+        )
+        .route(
+            "/api/admin/settings/logo",
+            post(api_logo_upload).delete(api_logo_delete),
+        )
+        .route("/api/admin/backup", get(api_admin_backup))
         .route("/api/audit", get(api_audit))
         .route("/api/cluster", get(api_cluster))
         .route(

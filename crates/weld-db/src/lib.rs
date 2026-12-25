@@ -15,6 +15,7 @@ pub const MIGRATION_0009: &str = include_str!("../migrations/0009_protection.sql
 pub const MIGRATION_0010: &str = include_str!("../migrations/0010_ssh.sql");
 pub const MIGRATION_0011: &str = include_str!("../migrations/0011_identity.sql");
 pub const MIGRATION_0012: &str = include_str!("../migrations/0012_secrets_reports.sql");
+pub const MIGRATION_0013: &str = include_str!("../migrations/0013_settings.sql");
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -34,6 +35,51 @@ pub struct Project {
     pub path: String,
     pub name: String,
     pub description: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SiteSettings {
+    pub site_name: String,
+    pub allow_signups: bool,
+    pub allowed_email_domain: String,
+    pub default_group: String,
+    pub password_min_length: i64,
+    pub password_require_upper: bool,
+    pub password_require_lower: bool,
+    pub password_require_digit: bool,
+    pub password_require_special: bool,
+    pub session_timeout_minutes: i64,
+    pub has_custom_logo: bool,
+    pub logo_updated_at: String,
+    pub smtp_host: String,
+    pub smtp_port: i64,
+    pub smtp_user: String,
+    pub smtp_pass_enc: String,
+    pub smtp_from: String,
+}
+
+impl Default for SiteSettings {
+    fn default() -> Self {
+        SiteSettings {
+            site_name: "Weld".to_string(),
+            allow_signups: true,
+            allowed_email_domain: String::new(),
+            default_group: String::new(),
+            password_min_length: 8,
+            password_require_upper: false,
+            password_require_lower: false,
+            password_require_digit: false,
+            password_require_special: false,
+            session_timeout_minutes: 0,
+            has_custom_logo: false,
+            logo_updated_at: String::new(),
+            smtp_host: String::new(),
+            smtp_port: 587,
+            smtp_user: String::new(),
+            smtp_pass_enc: String::new(),
+            smtp_from: String::new(),
+        }
+    }
 }
 
 pub struct Db {
@@ -98,6 +144,9 @@ impl Db {
             .map_err(|e| e.to_string())?;
         self.conn
             .execute_batch(MIGRATION_0012)
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute_batch(MIGRATION_0013)
             .map_err(|e| e.to_string())?;
         self.ensure_column("users", "totp_secret", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("users", "totp_enabled", "INTEGER NOT NULL DEFAULT 0")?;
@@ -217,7 +266,9 @@ impl Db {
             .conn
             .prepare(
                 "SELECT u.id,u.name,u.email,u.pass_hash,u.totp_secret,u.totp_enabled,u.disabled,u.is_admin FROM sessions s \
-                 JOIN users u ON u.id=s.user_id WHERE s.token=?1",
+                 JOIN users u ON u.id=s.user_id WHERE s.token=?1 \
+                 AND (COALESCE((SELECT session_timeout_minutes FROM site_settings WHERE id=1),0) <= 0 \
+                      OR datetime(s.created_at, '+' || CAST((SELECT session_timeout_minutes FROM site_settings WHERE id=1) AS TEXT) || ' minutes') > datetime('now'))",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -2265,6 +2316,149 @@ impl Db {
         self.pull_by_number(project_id, number)?
             .ok_or_else(|| "pull vanished".into())
     }
+    pub fn user_count(&self) -> i64 {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    pub fn site_settings(&self) -> Result<SiteSettings, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT site_name,allow_signups,allowed_email_domain,default_group,\
+             password_min_length,password_require_upper,password_require_lower,\
+             password_require_digit,password_require_special,session_timeout_minutes,\
+             (logo_data IS NOT NULL),logo_updated_at,smtp_host,smtp_port,smtp_user,\
+             smtp_pass_enc,smtp_from FROM site_settings WHERE id=1",
+            )
+            .map_err(|e| e.to_string())?;
+        let row = stmt.query_row([], |r| {
+            Ok(SiteSettings {
+                site_name: r.get(0)?,
+                allow_signups: r.get::<_, i64>(1)? != 0,
+                allowed_email_domain: r.get(2)?,
+                default_group: r.get(3)?,
+                password_min_length: r.get(4)?,
+                password_require_upper: r.get::<_, i64>(5)? != 0,
+                password_require_lower: r.get::<_, i64>(6)? != 0,
+                password_require_digit: r.get::<_, i64>(7)? != 0,
+                password_require_special: r.get::<_, i64>(8)? != 0,
+                session_timeout_minutes: r.get(9)?,
+                has_custom_logo: r.get::<_, i64>(10)? != 0,
+                logo_updated_at: r.get(11)?,
+                smtp_host: r.get(12)?,
+                smtp_port: r.get(13)?,
+                smtp_user: r.get(14)?,
+                smtp_pass_enc: r.get(15)?,
+                smtp_from: r.get(16)?,
+            })
+        });
+        match row {
+            Ok(s) => Ok(s),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(SiteSettings::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn set_site_settings(&self, s: &SiteSettings) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO site_settings(id,site_name,allow_signups,allowed_email_domain,default_group,\
+                 password_min_length,password_require_upper,password_require_lower,password_require_digit,\
+                 password_require_special,session_timeout_minutes,smtp_host,smtp_port,smtp_user,smtp_pass_enc,smtp_from) \
+                 VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) \
+                 ON CONFLICT(id) DO UPDATE SET site_name=?1,allow_signups=?2,allowed_email_domain=?3,\
+                 default_group=?4,password_min_length=?5,password_require_upper=?6,password_require_lower=?7,\
+                 password_require_digit=?8,password_require_special=?9,session_timeout_minutes=?10,\
+                 smtp_host=?11,smtp_port=?12,smtp_user=?13,smtp_pass_enc=?14,smtp_from=?15",
+                params![
+                    s.site_name,
+                    s.allow_signups as i64,
+                    s.allowed_email_domain,
+                    s.default_group,
+                    s.password_min_length,
+                    s.password_require_upper as i64,
+                    s.password_require_lower as i64,
+                    s.password_require_digit as i64,
+                    s.password_require_special as i64,
+                    s.session_timeout_minutes,
+                    s.smtp_host,
+                    s.smtp_port,
+                    s.smtp_user,
+                    s.smtp_pass_enc,
+                    s.smtp_from,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_logo(&self, data: &[u8], mime: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE site_settings SET logo_data=?1,logo_mime=?2,logo_updated_at=datetime('now') WHERE id=1",
+                params![data, mime],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_logo(&self) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE site_settings SET logo_data=NULL,logo_mime='',logo_updated_at='' WHERE id=1",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn custom_logo(&self) -> Result<Option<(Vec<u8>, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT logo_data,logo_mime FROM site_settings WHERE id=1 AND logo_data IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        let row = stmt.query_row([], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+        });
+        match row {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn add_user_to_group_by_name(&self, group_name: &str, user_id: i64) -> bool {
+        let name = group_name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let groups = match self.list_groups() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        let gid = groups
+            .iter()
+            .find(|(_, n)| n.eq_ignore_ascii_case(name))
+            .map(|(id, _)| *id);
+        match gid {
+            Some(id) => self.add_group_member(id, user_id).is_ok(),
+            None => false,
+        }
+    }
+
+    pub fn backup_to(&self, path: &Path) -> Result<(), String> {
+        let _ = std::fs::remove_file(path);
+        self.conn
+            .execute(
+                "VACUUM INTO ?1",
+                params![path.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn bump_counter(&self, project_id: i64, at_least: i64) -> Result<(), String> {
         self.conn.execute(
             "INSERT INTO entity_counters(project_id,next_number) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET next_number=MAX(next_number,?2)",
@@ -2294,5 +2488,52 @@ mod tests {
         assert!(Db::valid_project_path("demo/sub-1"));
         assert!(!Db::valid_project_path("../x"));
         assert!(!Db::valid_project_path("/abs"));
+    }
+
+    #[test]
+    fn site_settings_roundtrip_and_logo() {
+        let db = Db::open_in_memory().unwrap();
+        let d = db.site_settings().unwrap();
+        assert_eq!(d.site_name, "Weld");
+        assert!(d.allow_signups);
+        assert_eq!(d.password_min_length, 8);
+        assert!(!d.has_custom_logo);
+        assert_eq!(db.user_count(), 0);
+
+        let mut s = d.clone();
+        s.site_name = "Acme Git".to_string();
+        s.allow_signups = false;
+        s.allowed_email_domain = "*.example.com".to_string();
+        s.default_group = "devs".to_string();
+        s.password_min_length = 12;
+        s.password_require_upper = true;
+        s.session_timeout_minutes = 60;
+        s.smtp_host = "smtp.example.com".to_string();
+        s.smtp_port = 465;
+        db.set_site_settings(&s).unwrap();
+        let got = db.site_settings().unwrap();
+        assert_eq!(got.site_name, "Acme Git");
+        assert!(!got.allow_signups);
+        assert_eq!(got.allowed_email_domain, "*.example.com");
+        assert_eq!(got.default_group, "devs");
+        assert_eq!(got.password_min_length, 12);
+        assert!(got.password_require_upper);
+        assert_eq!(got.session_timeout_minutes, 60);
+        assert_eq!(got.smtp_host, "smtp.example.com");
+        assert_eq!(got.smtp_port, 465);
+
+        db.set_logo(b"<svg/>", "image/svg+xml").unwrap();
+        assert!(db.site_settings().unwrap().has_custom_logo);
+        let (bytes, mime) = db.custom_logo().unwrap().unwrap();
+        assert_eq!(bytes, b"<svg/>");
+        assert_eq!(mime, "image/svg+xml");
+        db.clear_logo().unwrap();
+        assert!(!db.site_settings().unwrap().has_custom_logo);
+        assert!(db.custom_logo().unwrap().is_none());
+
+        let u = db.create_user("bob", "b@example.com", "hash").unwrap();
+        db.create_group("devs").unwrap();
+        assert!(db.add_user_to_group_by_name("Devs", u.id));
+        assert_eq!(db.user_count(), 1);
     }
 }

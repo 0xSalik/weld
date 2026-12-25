@@ -1,7 +1,8 @@
 import { writable } from 'svelte/store';
-import type { User } from './api';
+import type { SiteSettings, User } from './api';
 
 export const currentUser = writable<User | null>(null);
+export const siteSettings = writable<SiteSettings | null>(null);
 export const paletteOpen = writable(false);
 export const toasts = writable<{ id: number; message: string }[]>([]);
 

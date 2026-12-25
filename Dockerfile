@@ -20,7 +20,9 @@ COPY --from=builder /src/target/release/weld /usr/local/bin/weld
 COPY --from=builder /src/target/release/weld-agent /usr/local/bin/weld-agent
 RUN useradd -m weld && mkdir -p /var/lib/weld && chown weld:weld /var/lib/weld
 USER weld
-ENV WELD_DATA_DIR=/var/lib/weld WELD_BIND=0.0.0.0 WELD_HTTP_PORT=6610
+ENV WELD_DATA_DIR=/var/lib/weld WELD_BIND=0.0.0.0 WELD_HTTP_PORT=6610 WELD_SSH_PORT=6611
 VOLUME ["/var/lib/weld"]
-EXPOSE 6610
+EXPOSE 6610 6611
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fs http://127.0.0.1:6610/healthz || exit 1
 ENTRYPOINT ["weld"]
